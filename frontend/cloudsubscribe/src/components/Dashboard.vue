@@ -63,11 +63,38 @@
           {{ refreshedText || "等待更新" }}
         </span>
         <v-spacer />
+        <v-btn
+          variant="text"
+          color="primary"
+          size="small"
+          prepend-icon="mdi-playlist-play"
+          :loading="autoSubscribeRunning"
+          title="立即执行一次榜单自动订阅"
+          @click="autoSubscribeVisible = true">
+          立即自动订阅
+        </v-btn>
         <v-btn icon="mdi-refresh" variant="text" size="small" :loading="loading" title="刷新" @click="loadOverview" />
       </v-card-actions>
     </v-card>
 
+    <ConfirmDialog
+      v-model="autoSubscribeVisible"
+      title="立即执行自动订阅"
+      icon="mdi-playlist-play"
+      icon-color="primary"
+      alert-text="将按当前榜单自动订阅配置立即抓取一次，不会修改定时任务配置。"
+      confirm-text="开始执行"
+      :loading="autoSubscribeRunning"
+      persistent
+      @confirm="confirmAutoSubscribe">
+      确认立即执行一次榜单自动订阅？
+    </ConfirmDialog>
+
     <StrmMaintenanceCard :api="pluginApi" :card-flat="cardFlat" />
+
+    <v-snackbar v-model="snackbarVisible" :color="snackbarColor" location="top" timeout="2500">
+      {{ snackbarText }}
+    </v-snackbar>
   </div>
 </template>
 
@@ -76,6 +103,8 @@ import { computed, onMounted, onUnmounted, ref, watch } from "vue"
 import { connectRuntimeStream } from "../utils/runtimeStream.js"
 import CheckinDashboard from "./dashboard/CheckinDashboard.vue"
 import StrmMaintenanceCard from "./dashboard/StrmMaintenanceCard.vue"
+import ConfirmDialog from "./dialogs/ConfirmDialog.vue"
+import { useSnackbar } from "../composables/useSnackbar"
 import { createPluginApi } from "../api"
 
 const props = defineProps({
@@ -86,6 +115,24 @@ const props = defineProps({
 })
 
 const pluginApi = createPluginApi(props.api, () => props.pluginId)
+const { snackbarVisible, snackbarText, snackbarColor, showMessage } = useSnackbar()
+
+const autoSubscribeVisible = ref(false)
+const autoSubscribeRunning = ref(false)
+
+async function confirmAutoSubscribe() {
+  if (autoSubscribeRunning.value) return
+  autoSubscribeRunning.value = true
+  try {
+    const res = await pluginApi.config.runAutoSubscribe({})
+    showMessage(res?.message || "自动订阅已提交", res?.success === false ? "error" : "success")
+  } catch (err) {
+    showMessage(err?.message || "自动订阅执行失败", "error")
+  } finally {
+    autoSubscribeRunning.value = false
+    autoSubscribeVisible.value = false
+  }
+}
 
 const loading = ref(false)
 const loaded = ref(false)

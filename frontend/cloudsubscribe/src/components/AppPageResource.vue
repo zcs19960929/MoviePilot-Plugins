@@ -10,6 +10,20 @@
       @change="onTabChange"
       @toggle-filter="showFilterBar = !showFilterBar" />
 
+    <div class="media-tools-bar d-flex align-center ga-2 mb-2">
+      <v-spacer />
+      <v-btn
+        variant="tonal"
+        color="teal-darken-1"
+        size="small"
+        prepend-icon="mdi-image-refresh-outline"
+        :loading="refreshingImages"
+        :disabled="refreshingImages"
+        @click="refreshImagesVisible = true">
+        补齐图片
+      </v-btn>
+    </div>
+
     <FilterBar
       v-model="mediaFilters"
       :visible="showFilterBar"
@@ -131,6 +145,45 @@
       @update:target="crossTargetDrive = $event"
       @confirm="confirmCrossTransfer" />
 
+    <v-dialog v-model="refreshImagesVisible" max-width="540">
+      <v-card rounded="xl">
+        <v-card-title class="text-subtitle-1 font-weight-bold px-5 pt-4 pb-2">补齐节目图片</v-card-title>
+        <v-card-text class="px-5 py-3">
+          <v-text-field
+            v-model="refreshImagesPath"
+            label="剧集目录（网盘路径）"
+            placeholder="/nas媒体库/电视剧/欧美剧"
+            density="compact"
+            variant="outlined"
+            hide-details
+            class="mb-3" />
+          <v-alert type="info" variant="tonal" density="compact" class="text-caption">
+            预演只统计缺图数量，不写盘；执行时才会下载并写入 poster/fanart。
+          </v-alert>
+          <div v-if="refreshImagesResult" class="text-caption mt-3">{{ refreshImagesResult }}</div>
+        </v-card-text>
+        <v-card-actions class="px-5 pb-4">
+          <v-spacer />
+          <v-btn variant="text" :disabled="refreshingImages" @click="refreshImagesVisible = false">关闭</v-btn>
+          <v-btn
+            variant="tonal"
+            color="primary"
+            :loading="refreshingImages"
+            :disabled="!refreshImagesPath.trim()"
+            @click="runRefreshImages(true)">
+            预演
+          </v-btn>
+          <v-btn
+            color="primary"
+            :loading="refreshingImages"
+            :disabled="!refreshImagesPath.trim()"
+            @click="runRefreshImages(false)">
+            执行
+          </v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
     <v-snackbar v-model="snackbarVisible" :color="snackbarColor" location="top" timeout="2500">
       {{ snackbarText }}
     </v-snackbar>
@@ -172,6 +225,31 @@ const pluginApi = createPluginApi(props.api, () => props.pluginId)
 const resourceApi = computed(() => props.api)
 const resourcePluginId = computed(() => props.pluginId)
 const { snackbarVisible, snackbarText, snackbarColor, showMessage } = useSnackbar()
+
+const refreshImagesVisible = ref(false)
+const refreshImagesPath = ref("")
+const refreshingImages = ref(false)
+const refreshImagesResult = ref("")
+
+async function runRefreshImages(dryRun) {
+  if (refreshingImages.value) return
+  refreshingImages.value = true
+  refreshImagesResult.value = ""
+  try {
+    const res = await pluginApi.media.refreshImages({
+      cloud_path: refreshImagesPath.value.trim(),
+      dry_run: dryRun,
+      limit: 500,
+    })
+    refreshImagesResult.value = res?.message || (dryRun ? "预演完成" : "执行完成")
+    showMessage(res?.message || (dryRun ? "预演完成" : "执行完成"), res?.success === false ? "error" : "success")
+  } catch (error) {
+    refreshImagesResult.value = error?.message || "补齐图片失败"
+    showMessage(refreshImagesResult.value, "error")
+  } finally {
+    refreshingImages.value = false
+  }
+}
 
 const RAW_ICONS = {
   douban: `<svg class="icon" viewBox="0 0 1024 1024" version="1.1" xmlns="http://www.w3.org/2000/svg" width="18" height="18" data-rating-logo="douban" style="flex-shrink: 0;"><path d="M1003.52 872.448c0 72.38997333-58.68202667 131.072-131.072 131.072H151.552c-72.38997333 0-131.072-58.68202667-131.072-131.072V151.552c0-72.38997333 58.68202667-131.072 131.072-131.072h720.896c72.38997333 0 131.072 58.68202667 131.072 131.072v720.896z" fill="#00B51D"></path><path d="M822.59694933 184.32H201.40305067a11.501568 11.501568 0 0 0-11.501568 11.501568v46.01173333c0 6.35153067 5.15003733 11.501568 11.501568 11.501568h621.19389866a11.501568 11.501568 0 0 0 11.501568-11.501568v-46.01173333A11.501568 11.501568 0 0 0 822.59694933 184.32zM822.59694933 770.654208h-158.75549866l47.45352533-150.09928533h58.88955733a11.501568 11.501568 0 0 0 11.501568-11.501568V330.41066667a11.49610667 11.49610667 0 0 0-11.501568-11.501568h-516.36906666a11.501568 11.501568 0 0 0-11.501568 11.501568v278.642688c0 6.35153067 5.144576 11.501568 11.501568 11.501568h364.183552l-47.45898667 150.09928533h-131.23584l-34.799616-110.051328c-2.00430933-6.356992-8.781824-11.501568-15.13335467-11.501568H319.05655467c-6.35153067 0-9.87409067 5.144576-7.85885867 11.501568l34.79415467 110.051328H201.40305067a11.501568 11.501568 0 0 0-11.501568 11.501568v46.01719467c0 6.35153067 5.15003733 11.501568 11.501568 11.501568h621.19389866a11.501568 11.501568 0 0 0 11.501568-11.501568v-46.01719467a11.501568 11.501568 0 0 0-11.501568-11.501568z m-471.007232-233.82152533V402.620416c0-6.35153067 5.144576-11.501568 11.501568-11.501568h297.811968c6.35153067 0 11.501568 5.15549867 11.501568 11.501568v134.21226667a11.501568 11.501568 0 0 1-11.501568 11.501568H363.09128533a11.501568 11.501568 0 0 1-11.501568-11.501568z" fill="#FFFFFF"></path></svg>`,

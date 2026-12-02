@@ -139,6 +139,24 @@
         </v-btn>
         <div class="history-actions">
           <v-btn
+            color="teal-darken-1"
+            variant="text"
+            size="small"
+            title="对已有 STRM 的订阅批量评分并写入 episode_priority"
+            @click.stop="emit('rescore')">
+            <v-icon icon="mdi-star-check-outline" class="history-action-icon" />
+            <span class="history-action-label">重评</span>
+          </v-btn>
+          <v-btn
+            color="warning"
+            variant="text"
+            size="small"
+            title="清空评分缓存后按磁盘 STRM 重新评分"
+            @click.stop="emit('force-rescore')">
+            <v-icon icon="mdi-star-sync-outline" class="history-action-icon" />
+            <span class="history-action-label">强评</span>
+          </v-btn>
+          <v-btn
             color="primary"
             variant="text"
             size="small"
@@ -794,6 +812,8 @@ const props = defineProps({
 })
 const emit = defineEmits([
   "reconcile",
+  "rescore",
+  "force-rescore",
   "refresh",
   "clear",
   "delete",

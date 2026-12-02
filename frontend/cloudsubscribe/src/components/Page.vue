@@ -117,6 +117,8 @@
                 :enable-cloud-upgrade="historyPage.enableCloudUpgrade"
                 @refresh="loadPage"
                 @reconcile="confirmReconcileHistory"
+                @rescore="rescoreVisible = true"
+                @force-rescore="forceRescoreVisible = true"
                 @query-change="updateHistoryQuery"
                 @clear="openClearHistory"
                 @retry="confirmRetryHistory"
@@ -140,6 +142,32 @@
       :initial-mode="manualInitialMode"
       :initial-media="manualInitialMedia"
       @started="manualStarted" />
+    <ConfirmDialog
+      v-model="rescoreVisible"
+      title="批量重评分"
+      icon="mdi-star-check-outline"
+      icon-color="teal-darken-1"
+      alert-text="将为订阅中已有 STRM 的剧集重新计算优先级并写入 episode_priority，不会修改任何文件。"
+      confirm-text="开始重评"
+      :loading="rescoreLoading"
+      persistent
+      @confirm="confirmRescore">
+      确认对当前历史记录涉及的订阅执行重评分？
+    </ConfirmDialog>
+    <ConfirmDialog
+      v-model="forceRescoreVisible"
+      title="强制重评分"
+      icon="mdi-star-sync-outline"
+      icon-color="warning"
+      alert-text="将清空 episode_priority 缓存，再按磁盘上的 STRM 文件重新评分，结果覆盖旧评分。"
+      alert-type="warning"
+      confirm-text="确认强制重评"
+      confirm-color="warning"
+      :loading="forceRescoreLoading"
+      persistent
+      @confirm="confirmForceRescore">
+      确认清空评分缓存并重新评分？该操作不可撤销。
+    </ConfirmDialog>
     <ConfirmDialog
       v-model="searchConfirmVisible"
       :title="immediateSearchDialogTitle"
@@ -372,6 +400,41 @@ async function confirmReconcileHistory() {
     notify(err?.message || "校准状态失败", "error")
   } finally {
     reconcilingHistory.value = false
+  }
+}
+
+const rescoreVisible = ref(false)
+const forceRescoreVisible = ref(false)
+const rescoreLoading = ref(false)
+const forceRescoreLoading = ref(false)
+
+async function confirmRescore() {
+  if (rescoreLoading.value) return
+  rescoreLoading.value = true
+  try {
+    const res = await pluginApi.history.batchRescore({})
+    notify(res?.message || "重评分已提交", res?.success === false ? "error" : "success")
+    if (res?.success !== false) await loadPage()
+  } catch (err) {
+    notify(err?.message || "重评分失败", "error")
+  } finally {
+    rescoreLoading.value = false
+    rescoreVisible.value = false
+  }
+}
+
+async function confirmForceRescore() {
+  if (forceRescoreLoading.value) return
+  forceRescoreLoading.value = true
+  try {
+    const res = await pluginApi.history.forceRescore({})
+    notify(res?.message || "强制重评分已提交", res?.success === false ? "error" : "success")
+    if (res?.success !== false) await loadPage()
+  } catch (err) {
+    notify(err?.message || "强制重评分失败", "error")
+  } finally {
+    forceRescoreLoading.value = false
+    forceRescoreVisible.value = false
   }
 }
 
