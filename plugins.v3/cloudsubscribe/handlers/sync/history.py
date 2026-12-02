@@ -54,7 +54,7 @@ class HistoryService(OwnerDelegator):
         target_key = self._key_for(fields.get("target_drive_key")) or self._key_for(
             getattr(self._cloud_drive, "key", "")
         )
-        target_drive = self._scoped_drive(target_key) or self._cloud_drive
+        target_drive = self._load_drive(target_key) or self._cloud_drive
         cloud_drive_name = str(
             getattr(target_drive, "name", "网盘") or "网盘"
         ).strip()
