@@ -1,7 +1,6 @@
 # CloudSubscribe 源码目录
 
-本目录是 `CloudSubscribe` 的 MoviePilot v2 后端源码及 Release 前端产物目录。面向用户的安装、配置和功能说明见
-[网盘订阅助手使用说明](../../docs/cloudsubscribe.md)。
+本目录包含 `CloudSubscribe` 的 MoviePilot V3 后端源码和前端构建产物。[安装方式](../../README.md#安装)见仓库首页。
 
 ## 目录职责
 
@@ -14,7 +13,7 @@ cloudsubscribe/
 ├── handlers/            # 搜索、订阅、同步、通知和 API 编排
 ├── search/              # 搜索源客户端
 ├── utils/               # 文件解析、匹配、Magnet 和 STRM 工具
-└── dist/assets/         # CI 构建后写入 Release ZIP 的 Vue 模块联邦产物
+└── dist/assets/         # 随 Release ZIP 发布的 Vue 模块联邦构建产物
 ```
 
 ## 模块边界
@@ -27,14 +26,13 @@ cloudsubscribe/
 
 ## 前端与发布
 
-前端源码位于 [`frontend/cloudsubscribe`](../../frontend/cloudsubscribe)。
-[`plugins-release.yml`](../../.github/workflows/plugins-release.yml) 在发布时生成并打入插件 ZIP。
+[`release-cloudsubscribe.yml`](../../.github/workflows/release-cloudsubscribe.yml) 将插件源码和 `dist/assets/` 中的前端构建产物一起打包发布。
 
 插件版本必须同时更新：
 
 - `__init__.py` 中的 `plugin_version`
-- 仓库根目录 [`package.v2.json`](../../package.v2.json) 中的 `version`
-- `package.v2.json` 中对应版本的 `history`
+- 仓库根目录 [`package.v3.json`](../../package.v3.json) 中的 `version`
+- `package.v3.json` 中对应版本的 `history`
 
 发布标签与资产命名遵循 MoviePilot 约定：
 
