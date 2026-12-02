@@ -6,7 +6,8 @@ import {fileURLToPath} from "node:url";
 
 const outputDir = resolve(
     fileURLToPath(new URL(".", import.meta.url)),
-    "../../plugins.v2/cloudsubscribe/dist/assets",
+    // 本仓库为 v3 布局：构建产物直接写入 plugins.v3/cloudsubscribe/dist/assets
+    "../../plugins.v3/cloudsubscribe/dist/assets",
 );
 
 export default defineConfig({
