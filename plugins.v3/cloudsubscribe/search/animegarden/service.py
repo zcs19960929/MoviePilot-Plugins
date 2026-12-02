@@ -61,8 +61,9 @@ class AnimeGardenSearchService:
             "exclude": filters["exclude"],
             "list_mode": is_list_mode,
         })
-        if cache_key in self._search_cache:
-            return self._search_cache[cache_key]
+        cached = self._search_cache.get(cache_key)
+        if cached is not None:
+            return cached
 
         if is_list_mode:
             all_rows = []
@@ -191,7 +192,6 @@ class AnimeGardenSearchService:
         return normalized[:limit]
 
     def clear_cache(self) -> int:
-        with self._lock:
-            count = len(self._cache)
-            self._cache.clear()
-            return count
+        count = len(list(self._search_cache.items()))
+        self._search_cache.clear()
+        return count
