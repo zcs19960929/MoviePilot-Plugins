@@ -24,6 +24,7 @@ class StrmMaintenanceApi(OwnerDelegator):
             }
         return service.rebuild(
             str(data.get("cloud_path") or ""),
+            drive_key=str(data.get("drive_key") or ""),
             recursive=bool(data.get("recursive", True)),
             dry_run=dry_run,
             overwrite=str(data.get("overwrite") or "stale"),

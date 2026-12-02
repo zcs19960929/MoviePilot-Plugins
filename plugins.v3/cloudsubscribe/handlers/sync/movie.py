@@ -241,28 +241,30 @@ class MovieSyncProcessor(OwnerDelegator):
                     return transferred_count
             self._set_task_phase(subscribe, "检查网盘内容", 25)
 
-            if not is_best_version:
-                existing_movie = self._timed_sync_call(
-                    "cloud_scan",
-                    self._find_cloud_movie_file,
-                    subscribe,
-                    mediainfo,
+            if not is_best_version or not upgrade_target_exists:
+                checked, existing_drive, existing_movie = self._timed_sync_call(
+                    "cloud_scan", self._scan_subscription_movies, subscribe, mediainfo
                 )
                 if existing_movie:
-                    cloud_dir, file_name, _ = existing_movie
-                    logger.info(
-                        f"目标电影已存在，结束订阅：{cloud_dir.rstrip('/')}/{file_name}"
+                    cloud_dir, file_name, file_item = existing_movie
+                    logger.info(f"目标电影已存在：{existing_drive} {cloud_dir}/{file_name}")
+                    if is_best_version:
+                        return transferred_count
+                    path = self._generate_strm(
+                        cloud_dir, file_name, target_file=file_item, drive_key=existing_drive
                     )
-                    self._generate_strm(cloud_dir, file_name)
-                    self._scrape_metadata(cloud_dir, file_name, mediainfo)
+                    self._scrape_metadata(cloud_dir, file_name, mediainfo, drive_key=existing_drive)
+                    if path:
+                        self._media_server_notifier.notify(path, mediainfo, file_name)
                     if not transient_target:
                         self._subscribe_handler.check_and_finish_subscribe(
-                            subscribe=subscribe,
-                            mediainfo=mediainfo,
-                            success_episodes=[1],
+                            subscribe=subscribe, mediainfo=mediainfo, success_episodes=[1],
                         )
                     if track_points and self._search_handler:
                         self._search_handler.clear_subscription_budgets(sub_key)
+                    return transferred_count
+                if not checked:
+                    logger.warning(f"电影 {mediainfo.title} 的网盘目录读取不完整，本轮跳过")
                     return transferred_count
 
             # 手动资源直接进入现有匹配转存链，否则查询搜索源。
@@ -564,17 +566,25 @@ class MovieSyncProcessor(OwnerDelegator):
                             )
 
                         organize_enabled = getattr(self, "_organize_after_transfer", True)
+                        target_drive_key = self._resolve_target_key_for_resource(
+                            resource, share_url
+                        )
+                        if upgrade_target_exists and target_drive_key != self._primary_key():
+                            continue
                         staging_dir = self._resource_staging_dir(
-                            share_url, matched_file
+                            share_url, matched_file, target_drive_key
                         )
                         if organize_enabled and not direct_cloud_resource:
                             staging_dir = (
-                                f"{self._cloud_transfer_path.rstrip('/')}/"
+                                f"{self._transfer_path_for(target_drive_key).rstrip('/')}/"
                                 f"{self._staging_label(subscribe, mediainfo, None)}"
                             )
                         if organize_enabled:
                             save_dir, target_name = self._platform_target(
-                                self._CLOUD_MEDIA_ROOT, subscribe, mediainfo, file_name
+                                self._media_root_for(target_drive_key),
+                                subscribe,
+                                mediainfo,
+                                file_name,
                             )
                             if is_upgrade and self._upgrade_mode == "coexist":
                                 target_name = self._coexist_target_name(
@@ -621,6 +631,7 @@ class MovieSyncProcessor(OwnerDelegator):
                                 transfer_target_name,
                                 matched_file.get("sha1"),
                                 media_type="movie",
+                                target_drive_key=target_drive_key,
                             )
                         if not success:
                             if self._stop_requested():
@@ -637,6 +648,7 @@ class MovieSyncProcessor(OwnerDelegator):
                                 video_file=matched_file,
                                 target_video_name=target_name,
                                 media_type="movie",
+                                target_drive_key=target_drive_key,
                             )
 
                         # 记录历史
@@ -654,6 +666,7 @@ class MovieSyncProcessor(OwnerDelegator):
                             source_md5=matched_file.get("md5") or "",
                             rule_score=current_score,
                             upgrade=is_upgrade,
+                            target_drive_key=target_drive_key,
                         )
                         history.append(history_item)
 
@@ -698,6 +711,7 @@ class MovieSyncProcessor(OwnerDelegator):
                                 ),
                                 upgrade_old_size=upgrade_old_size,
                                 subtitles=subtitles,
+                                drive_key=target_drive_key,
                             )
                             if not strm_path and not pending_key:
                                 history_item["status"] = "失败"

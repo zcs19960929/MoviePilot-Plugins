@@ -101,7 +101,6 @@ class TelevisionSyncProcessor(OwnerDelegator):
                 correct_count(subscribe, mediainfo)
             self._set_task_phase(subscribe, "核对播出范围", 20)
             season = normalize_season(subscribe.season)
-            cloud_drive_name = self._cloud_drive_name()
             total_ep = subscribe.total_episode or 0
             start_ep = subscribe.start_episode or 1
             if total_ep <= 0 and mediainfo:
@@ -127,7 +126,7 @@ class TelevisionSyncProcessor(OwnerDelegator):
             )
             if not cloud_valid:
                 logger.warning(
-                    f"{mediainfo.title_year} S{season:02d} 无法读取{cloud_drive_name}实际数据，"
+                    f"{mediainfo.title_year} S{season:02d} 网盘读取不完整：{cloud_label}，"
                     "本轮跳过，不修改订阅进度"
                 )
                 return transferred_count
@@ -154,20 +153,20 @@ class TelevisionSyncProcessor(OwnerDelegator):
                         total_episode=total_ep,
                     )
                 logger.debug(
-                    f"{cloud_drive_name}已存在 "
+                    "已存在 "
                     f"{self._format_episode_ranges(existing_episodes_in_resources)}，缺失 "
                     f"{self._format_episode_ranges(set(missing_episodes))}"
                 )
                 if restored_missing:
                     logger.warning(
-                        f"媒体库与{cloud_drive_name}均不存在，已删除订阅误标并恢复缺集："
+                        "各网盘均不存在，已删除订阅误标并恢复缺集："
                         f"{self._format_episode_ranges(restored_missing)}"
                     )
 
             if expected_episodes and not missing_episodes and not discover_manual_episodes:
                 logger.info(
                     f"{mediainfo.title_year} S{season:02d} "
-                    f"{cloud_drive_name}已完整存在"
+                    "已在网盘完整存在"
                 )
                 if not transient_target:
                     self._subscribe_handler.check_and_finish_subscribe(
@@ -185,6 +184,16 @@ class TelevisionSyncProcessor(OwnerDelegator):
                     episode for episode in missing_episodes
                     if episode >= subscribe.start_episode
                 ]
+
+            if self._get_data:
+                with self._offline_pending_lock:
+                    pending = self._get_data(self._OFFLINE_PENDING_KEY) or {}
+                    missing_episodes = self._unreserved_episodes(
+                        pending, season=season, targets=missing_episodes,
+                        mediainfo=mediainfo, subscribe=subscribe,
+                    )
+                if not missing_episodes and not discover_manual_episodes:
+                    return transferred_count
 
             logger.debug(
                 f"{mediainfo.title_year} S{season:02d} 待转存剧集："
@@ -563,28 +572,38 @@ class TelevisionSyncProcessor(OwnerDelegator):
 
                                 is_upgrade = False
 
+                                item_resource = resource_by_url.get(
+                                    str(matched_file.get("url") or "").strip(), resource
+                                )
+                                item_share_url = str(
+                                    matched_file.get("url") or share_url
+                                )
+                                target_drive_key = self._resolve_target_key_for_resource(
+                                    item_resource, item_share_url
+                                )
                                 organize_enabled = getattr(self, "_organize_after_transfer", True)
                                 if organize_enabled:
                                     target_dir, target_name = self._platform_target(
-                                        self._CLOUD_MEDIA_ROOT, subscribe, mediainfo,
+                                        self._media_root_for(target_drive_key),
+                                        subscribe, mediainfo,
                                         file_name, season, episode
                                     )
                                 else:
                                     target_dir = self._resource_staging_dir(
-                                        str(matched_file.get("url") or share_url),
+                                        item_share_url,
                                         matched_file,
+                                        target_drive_key,
                                     )
                                     target_name = file_name
                                 matched_items.append({
                                     "file": matched_file,
-                                    "resource": resource_by_url.get(
-                                        str(matched_file.get("url") or "").strip(), resource
-                                    ),
+                                    "resource": item_resource,
                                     "episode": episode,
                                     "score": current_score,
                                     "is_upgrade": is_upgrade,
                                     "target_dir": target_dir,
                                     "target_name": target_name,
+                                    "target_drive_key": target_drive_key,
                                     "subtitle_files": self._companion_subtitle_files(
                                         share_files,
                                         matched_file,
@@ -671,6 +690,9 @@ class TelevisionSyncProcessor(OwnerDelegator):
                                 source_md5=item["file"].get("md5") or "",
                                 rule_score=current_score,
                                 upgrade=is_upgrade,
+                                target_drive_key=str(
+                                    item.get("target_drive_key") or ""
+                                ),
                             )
                             history.append(history_item)
 

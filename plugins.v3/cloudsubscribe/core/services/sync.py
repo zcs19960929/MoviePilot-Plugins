@@ -55,6 +55,13 @@ class SyncExecutionService(OwnerDelegator):
         stop_event = getattr(self, "_stop_event", None)
         if stop_event is not None and stop_event.is_set():
             stop_event.clear()
+        # 线程池会复用线程，上一个任务残留的 task_local.stop_event 必须一并清除，
+        # 否则新任务在入口就被判为「已停止」而直接退出（表现为提交成功但没有历史记录）。
+        task_local = getattr(self, "_task_local", None)
+        if task_local is not None:
+            leftover = getattr(task_local, "stop_event", None)
+            if leftover is not None and leftover.is_set():
+                leftover.clear()
         return self.sync_subscribes(**sync_kwargs, wait_for_slot=True)
 
     def _submit_sync_operation(

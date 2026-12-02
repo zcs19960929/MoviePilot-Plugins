@@ -49,8 +49,14 @@ class HistoryService(OwnerDelegator):
         media_data = self._serialize_mediainfo(mediainfo)
         media_source, media_id = media_identity(mediainfo)
         effective_media = self._effective_mediainfo(subscribe, mediainfo)
+        # 目标盘以记录字段为准：跟随分享网盘时目标可能不是主盘，
+        # 直接读 self._cloud_drive 会把夸克记录误标成「跨盘到 115」。
+        target_key = self._key_for(fields.get("target_drive_key")) or self._key_for(
+            getattr(self._cloud_drive, "key", "")
+        )
+        target_drive = self._scoped_drive(target_key) or self._cloud_drive
         cloud_drive_name = str(
-            getattr(self._cloud_drive, "name", "网盘") or "网盘"
+            getattr(target_drive, "name", "网盘") or "网盘"
         ).strip()
         item = {
             "title": effective_media.title,
@@ -79,8 +85,8 @@ class HistoryService(OwnerDelegator):
         item.update(self._resource_history_meta(resource or {}, share_url))
         source_provider = self._resource_provider_for_url(share_url)
         if (
-                source_provider and self._cloud_drive
-                and source_provider.key != self._cloud_drive.key
+                source_provider and target_drive
+                and source_provider.key != target_drive.key
         ):
             source_file = CloudFile(
                 id="",
@@ -94,8 +100,8 @@ class HistoryService(OwnerDelegator):
                 "transfer_mode": "cross",
                 "source_drive_key": source_provider.key,
                 "source_drive_name": source_provider.name,
-                "target_drive_key": self._cloud_drive.key,
-                "target_drive_name": self._cloud_drive.name,
+                "target_drive_key": target_drive.key,
+                "target_drive_name": target_drive.name,
             })
             if self._cross_transfer_manager:
                 item.update(self._cross_transfer_manager.cache_info(
@@ -833,12 +839,16 @@ class HistoryService(OwnerDelegator):
         file_name = str(record.get("file_name") or "").strip()
         if not cloud_dir or not file_name:
             return None
-        if not self._strm_generator or not self._local_resource_path:
+        drive_key = self._key_for(
+            record.get("target_drive_key") or record.get("cloud_drive_key")
+        )
+        generator = self._strm_generator_for(drive_key)
+        if not generator or not self._local_resource_path:
             return None
         try:
-            strm_path = self._strm_generator.local_path(
+            strm_path = generator.local_path(
                 local_root=self._local_resource_path,
-                cloud_root=getattr(self, "_CLOUD_MEDIA_ROOT", "/"),
+                cloud_root=self._media_root_for(drive_key),
                 cloud_dir=cloud_dir,
                 file_name=file_name,
             )

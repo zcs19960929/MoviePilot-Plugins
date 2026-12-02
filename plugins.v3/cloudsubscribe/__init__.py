@@ -25,6 +25,7 @@ from .core import (
     get_component,
     resolve_component,
 )
+from .core.policy import follow_source
 from .core.api import (
     AccountApi,
     ConfigApi,
@@ -113,7 +114,7 @@ class CloudSubscribe(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/zcs19960929/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "3.1.0"
+    plugin_version = "3.3.7"
     # 插件作者
     plugin_author = "zcs19960929"
     # 作者主页
@@ -313,6 +314,35 @@ class CloudSubscribe(_PluginBase):
 
     def __getattr__(self, name):
         return resolve_component(self, _COMPONENT_TYPES, name, "_plugin_components")
+
+    # ------------------------------------------------------------------
+    # Trakt 待看同步：Watchlist → MoviePilot 订阅（无 UI，状态文件驱动）
+    # ------------------------------------------------------------------
+    def _trakt_state_path(self):
+        data_path = ""
+        for attr in ("_data_path", "plugin_data_path", "_plugin_data_path"):
+            value = getattr(self, attr, None)
+            if value:
+                data_path = value
+                break
+        from .core.trakt import resolve_state_path
+        return resolve_state_path(data_path)
+
+    def _trakt_add_subscribe(self, kind: str, entry: Dict[str, Any]) -> bool:
+        """把一条 Trakt 待看转成 MoviePilot 订阅。"""
+        from app.chain.subscribe import SubscribeChain
+
+        from .core.trakt import add_watchlist_subscription
+
+        return add_watchlist_subscription(SubscribeChain(), kind, entry)
+
+    def sync_trakt_watchlist(self) -> None:
+        """定时任务入口：拉取 Trakt 待看并创建订阅。"""
+        from .core.trakt import run_watchlist_sync
+        try:
+            run_watchlist_sync(self._trakt_add_subscribe, self._trakt_state_path())
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"Trakt 待看同步异常：{error}")
 
     def get_state(self) -> bool:
         return self._get_component(MoviePilotRegistration).get_state()
@@ -770,7 +800,7 @@ class CloudSubscribe(_PluginBase):
                 f"（令牌={'已配置' if cf_solver_key() else '未配置'}）"
             )
 
-        configured_resource_order = config.get("resource_type_order", ["115", "ed2k"])
+        configured_resource_order = config.get("resource_type_order") or ["115", "quark", "ed2k"]
         if not isinstance(configured_resource_order, list):
             configured_resource_order = [configured_resource_order]
         supported_resource_types = {d.id for d in DriverRegistry.get_definitions()} | {"ed2k", "magnet"}
@@ -785,6 +815,7 @@ class CloudSubscribe(_PluginBase):
                 target_drive
                 and target_drive in supported_resource_types
                 and target_drive not in self._resource_type_order
+                and not follow_source()
         ):
             self._resource_type_order.insert(0, target_drive)
         configured_metadata_url = str(config.get(

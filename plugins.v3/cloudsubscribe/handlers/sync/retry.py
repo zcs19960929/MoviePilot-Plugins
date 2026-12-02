@@ -181,6 +181,12 @@ class HistoryRetryService(OwnerDelegator):
         )
         if not record:
             raise ValueError("未找到对应的转存历史记录")
+        # 跟随分享网盘模式下，非主网盘的历史记录不能按主网盘重试，避免跨盘重复转存
+        record_drive_key = self._key_for(record.get("target_drive_key"))
+        if record_drive_key and record_drive_key != self._primary_key():
+            raise ValueError(
+                "该记录属于其他网盘，请在订阅中重新搜索，避免跨盘重复转存"
+            )
         if not force:
             can_retry, retry_title = self._history_retry_state(record)
             if not can_retry:

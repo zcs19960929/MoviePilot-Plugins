@@ -365,6 +365,7 @@ class SubtitleService(OwnerDelegator):
             season: Optional[int] = None,
             episode: Optional[int] = None,
             transferred_ids: Optional[set] = None,
+            target_drive_key: str = "",
     ) -> List[Dict[str, Any]]:
         """转存视频的伴随字幕，并返回可持久化的后处理描述。"""
         records = []
@@ -412,10 +413,11 @@ class SubtitleService(OwnerDelegator):
                         self._transfer_file,
                         item_url,
                         subtitle,
-                        self._cloud_transfer_path,
+                        self._transfer_path_for(target_drive_key),
                         target_name,
                         subtitle.get("sha1") or "",
                         media_type=media_type,
+                        target_drive_key=target_drive_key,
                     ))
                     if subtitle.get("staging_name"):
                         record["staging_name"] = str(subtitle["staging_name"])

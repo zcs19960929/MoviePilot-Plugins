@@ -683,6 +683,23 @@ class MoviePilotRegistration(OwnerDelegator):
             })
 
         services.append({
+            "id": "CloudSubscribe_TraktWatchlist",
+            "name": "Trakt 待看同步服务",
+            # 重载/重启后立即补跑一次，避免最长等 15 分钟才同步首条待看
+            "trigger": OrTrigger([
+                CronTrigger.from_crontab("*/15 * * * *"),
+                DateTrigger(
+                    run_date=(
+                        datetime.datetime.now(tz=pytz.timezone(settings.TZ))
+                        + datetime.timedelta(seconds=5)
+                    )
+                ),
+            ]),
+            "func": self.sync_trakt_watchlist,
+            "kwargs": {}
+        })
+
+        services.append({
             "id": "CloudSubscribe_TakeoverInstall",
             "name": "网盘订阅接管初始化",
             "trigger": DateTrigger(

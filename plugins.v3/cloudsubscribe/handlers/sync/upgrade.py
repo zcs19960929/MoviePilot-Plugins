@@ -83,6 +83,17 @@ class UpgradeService(OwnerDelegator):
                     "无法确认真实网盘文件，本轮跳过洗版"
                 )
                 return transferred_count
+            covered_elsewhere = set()
+            if len(self._subscription_drive_keys()) > 1:
+                checked, cloud_episodes, cloud_label = self._scan_cloud_resource_episodes(
+                    subscribe, mediainfo, season,
+                    max(1, int(subscribe.start_episode or 1)),
+                    max(0, int(subscribe.total_episode or 0)),
+                )
+                if not checked:
+                    logger.warning(f"网盘目录读取不完整，本轮跳过洗版：{cloud_label}")
+                    return transferred_count
+                covered_elsewhere = cloud_episodes - set(cloud_episode_files)
             if not cloud_episode_files:
                 upgrade_title = f"【洗版转存】{mediainfo.title} S{season:02d}"
                 if manual_upgrade:
@@ -188,7 +199,7 @@ class UpgradeService(OwnerDelegator):
             episodes_to_search = set(local_scores)
 
             if all_expected_episodes and target_episodes is None:
-                missing_eps = sorted(all_expected_episodes - set(local_scores.keys()))
+                missing_eps = sorted(all_expected_episodes - set(local_scores) - covered_elsewhere)
                 if missing_eps:
                     logger.debug(f"{upgrade_log_prefix} 缺失 {len(missing_eps)} 集：{missing_eps}")
                     episodes_to_search |= set(missing_eps)
@@ -480,6 +491,15 @@ class UpgradeService(OwnerDelegator):
                             sorted(set(pending_episodes) | share_episodes)
                         )
 
+                    target_drive_key = self._resolve_target_key_for_resource(resource, share_url)
+                    pending_episodes = set(pending_episodes) - covered_elsewhere
+                    if target_drive_key != self._primary_key():
+                        # 旧文件 ID 仅能在建立洗版基线的网盘内使用。
+                        pending_episodes -= set(cloud_episode_files)
+                    if not pending_episodes:
+                        continue
+                    pending_episodes = sorted(pending_episodes)
+
                     # 匹配需要升级的集数
                     self._set_upgrade_phase(subscribe, "比较版本", 65)
                     matched_items = []
@@ -531,7 +551,7 @@ class UpgradeService(OwnerDelegator):
                         )
 
                         target_dir, target_name = self._platform_target(
-                            self._CLOUD_MEDIA_ROOT, subscribe, mediainfo,
+                            self._media_root_for(target_drive_key), subscribe, mediainfo,
                             file_name, season, episode
                         )
                         if episode in baseline and self._upgrade_mode == "coexist":
@@ -573,6 +593,7 @@ class UpgradeService(OwnerDelegator):
                             "candidate_size": candidate_size,
                             "target_dir": target_dir,
                             "target_name": target_name,
+                            "target_drive_key": target_drive_key,
                             "is_upgrade": bool(episode in baseline),
                             "success_episodes": [],
                             "upgrade_old_cloud_dir": str(
@@ -651,6 +672,7 @@ class UpgradeService(OwnerDelegator):
                             source_md5=item["file"].get("md5") or "",
                             rule_score=new_score,
                             upgrade=item.get("is_upgrade", False),
+                            target_drive_key=item["target_drive_key"],
                         )
                         history.append(history_item)
 

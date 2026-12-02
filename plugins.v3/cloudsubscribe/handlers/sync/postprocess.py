@@ -133,7 +133,7 @@ class PostprocessBatchContext:
         self.notification_contexts: List[Tuple[Dict[str, Any], str]] = []
         # 批次两阶段：先汇总刮削请求，再统一登记终态，避免逐文件重复请求 TMDB
         self.scrape_requests: List[ScrapeRequest] = []
-        self.staging_dirs_to_clean: Set[str] = set()
+        self.staging_dirs_to_clean: Set[Tuple[str, str]] = set()
         self.commit_requests: List[CommitRequest] = []
         # 历史状态批次回写：逐文件整表重写会退化为 O(项数 × 历史条数)
         self.settled_success: Set[str] = set()
@@ -141,6 +141,8 @@ class PostprocessBatchContext:
         # 批次级缓存：整理开关与网盘哈希算法在一次批次内不变
         self.organize_enabled: bool = bool(organize_enabled)
         self.hash_algorithms: Optional[frozenset] = None
+        # 目录快照按路径缓存；不同网盘的同名路径必须隔离，切换网盘时整体失效
+        self.active_drive_key: str = ""
 
     def sync_rename(self, dir_path: str, old_file: Any, new_file: Any) -> None:
         """重命名成功后直接在内存索引中同步更新，避免向网盘重新发请求。"""
@@ -279,15 +281,12 @@ class PostprocessService(OwnerDelegator):
             item.get("offline_completed") or item.get("moved_at")
         )
         has_subtitles = bool((item or {}).get("subtitles"))
-        strm_enabled = bool(
-            self._strm_generate_enabled
-            and self._strm_generator
-            and self._local_resource_path
-        )
+        item_drive_key = self._key_for((item or {}).get("target_drive_key"))
+        strm_enabled = bool(self._strm_enabled_for(item_drive_key))
         metadata_enabled = bool(
             self._metadata_scraper
             and self._local_resource_path
-            and (self._nfo_scrape_enabled or self._image_scrape_enabled)
+            and self._scrape_enabled_for(item_drive_key)
         )
         return [
             {
@@ -482,16 +481,18 @@ class PostprocessService(OwnerDelegator):
             replacement_path: Optional[Path] = None,
     ) -> None:
         """新 STRM 就绪后清理路径不同的旧版本 STRM。"""
-        if not self._strm_generator or not self._local_resource_path:
+        item_drive_key = self._key_for(item.get("target_drive_key"))
+        generator = self._strm_generator_for(item_drive_key)
+        if not generator or not self._local_resource_path:
             return
         old_dir = str(item.get("upgrade_old_cloud_dir") or "").strip()
         old_name = str(item.get("upgrade_old_file_name") or "").strip()
         if not old_dir or not old_name:
             return
         try:
-            strm_path = self._strm_generator.local_path(
+            strm_path = generator.local_path(
                 local_root=self._local_resource_path,
-                cloud_root=self._CLOUD_MEDIA_ROOT,
+                cloud_root=self._media_root_for(item_drive_key),
                 cloud_dir=old_dir,
                 file_name=old_name,
             )
@@ -978,6 +979,8 @@ class PostprocessService(OwnerDelegator):
         candidate_names = [
             str(item.get("file_name") or ""),
             str(item.get("staging_name") or ""),
+            # 转存阶段保留分享内的原始文件名，后处理必须同时按原名查找
+            str(item.get("source_file_name") or ""),
             task_name,
             extract_ed2k_filename(str(item.get("share_url") or "")),
         ]
@@ -1041,15 +1044,17 @@ class PostprocessService(OwnerDelegator):
 
     def _cleanup_staging_dirs(self, ctx: "PostprocessBatchContext") -> None:
         """批次结束后清理空暂存目录；关闭整理时保留，被待处理项占用时跳过。"""
-        if not (getattr(self, "_organize_after_transfer", True) and self._cloud_batch_mutations):
+        if not getattr(self, "_organize_after_transfer", True):
             return
-        pending: set = set()
+        pending = set()
         for item in ctx.pending.values():
-            pending.update(self._staging_cleanup_candidates(item, ctx))
-        # 逐批次只检查一次：不做跨批次否决缓存，否则同订阅分批结算时目录会被永久跳过
-        for path in sorted(ctx.staging_dirs_to_clean - pending):
-            self._delete_empty_dir(path)
-        return
+            key = self._key_for(item.get("target_drive_key"))
+            with self._drive_scope(key):
+                pending.update((key, path) for path in self._staging_cleanup_candidates(item, ctx))
+        for key, path in sorted(ctx.staging_dirs_to_clean - pending):
+            if self._load_drive(key):
+                with self._drive_scope(key):
+                    self._delete_empty_dir(path)
 
     def _delete_empty_dir(self, path: str) -> bool:
         """目录确认无任何条目时删除它；其余情况一律保留。"""
@@ -1146,7 +1151,9 @@ class PostprocessService(OwnerDelegator):
             ctx.completed += 1
         # 无论成败都登记本项用过的暂存目录，批次结束只回收确认空的目录
         for candidate in self._staging_cleanup_candidates(item, ctx):
-            ctx.staging_dirs_to_clean.add(candidate)
+            ctx.staging_dirs_to_clean.add((
+                self._key_for(item.get("target_drive_key")), candidate,
+            ))
         task_id = self._postprocess_task_id(item)
         if not task_id or not self._postprocess_task_update:
             return
@@ -1225,20 +1232,24 @@ class PostprocessService(OwnerDelegator):
             ctx: PostprocessBatchContext,
     ) -> None:
         """登记刮削与终态提交请求，由批次统一执行（先批量刮削，再批量登记完成状态）。"""
+        item_drive_key = self._key_for(item.get("target_drive_key"))
         if (
                 ctx.organize_enabled
                 and media
                 and self._metadata_scraper
                 and self._local_resource_path
-                and (self._nfo_scrape_enabled or self._image_scrape_enabled)
+                and self._scrape_enabled_for(item_drive_key)
         ):
             self._update_postprocess_progress(item, pending_key, "metadata")
+            if strm_path and item_drive_key == "quark" and self._nfo_scrape_enabled:
+                item["postprocess_strm_path"] = str(strm_path)
             ctx.scrape_requests.append(ScrapeRequest(
                 media=media,
                 season=item.get("season"),
                 payload={
                     "cloud_dir": item["cloud_dir"],
                     "file_name": file_name,
+                    "drive_key": item_drive_key,
                     "notification_episodes": (
                         [item.get("episode")] if item.get("episode") else []
                     ),
@@ -1402,7 +1413,11 @@ class PostprocessService(OwnerDelegator):
                 continue
             source_file = self._locate_cloud_file(
                 staging_dir,
-                [staging_name, str((task or {}).get("name") or "").strip()],
+                [
+                    staging_name,
+                    str(item.get("source_file_name") or ""),
+                    str((task or {}).get("name") or "").strip(),
+                ],
                 self._extract_item_hash(item),
                 ctx,
                 item=item,
@@ -1443,6 +1458,27 @@ class PostprocessService(OwnerDelegator):
                 continue
             groups.setdefault(final_dir, {})[pending_key] = target_file
         return groups
+
+    def _mutate_due_files_by_drive(self, ctx: PostprocessBatchContext) -> None:
+        """批量改名和移动只接收当前盘的待处理项。"""
+        original_keys = ctx.due_keys
+        groups: Dict[str, List[str]] = {}
+        for pending_key in original_keys:
+            item = ctx.pending.get(pending_key) or {}
+            if item.get("postprocess_strm_path"):
+                continue
+            key = self._key_for(item.get("target_drive_key"))
+            groups.setdefault(key, []).append(pending_key)
+        try:
+            for key, pending_keys in groups.items():
+                if not self._load_drive(key):
+                    continue
+                ctx.due_keys = pending_keys
+                self._switch_ctx_drive(ctx, key)
+                with self._drive_scope(key):
+                    self._execute_batch_cloud_mutations(ctx)
+        finally:
+            ctx.due_keys = original_keys
 
     def _execute_batch_cloud_mutations(self, ctx: PostprocessBatchContext) -> None:
         """统一执行洗版旧文件批量避让、新文件批量重命名与批量移动。"""
@@ -1952,11 +1988,8 @@ class PostprocessService(OwnerDelegator):
             )
             return
 
-        if (
-                not self._strm_generate_enabled
-                or not self._strm_generator
-                or not self._local_resource_path
-        ):
+        item_drive_key = self._key_for(item.get("target_drive_key"))
+        if not self._strm_enabled_for(item_drive_key):
             self._organize_item_subtitles(item, pending_key, ctx, file_name)
             self._finalize_after_metadata(
                 item, pending_key, file_name, None, media, media_data, ctx
@@ -1965,7 +1998,11 @@ class PostprocessService(OwnerDelegator):
 
         self._update_postprocess_progress(item, pending_key, "strm")
         strm_path = self._generate_strm(
-            item["cloud_dir"], file_name, target_file=target_file, log_success=False
+            item["cloud_dir"],
+            file_name,
+            target_file=target_file,
+            log_success=False,
+            drive_key=item_drive_key,
         )
         if strm_path and not self._strm_file_ready(strm_path):
             logger.error(f"STRM 生成后文件不存在或为空：{strm_path}")
@@ -1998,14 +2035,44 @@ class PostprocessService(OwnerDelegator):
         """按序调度处理所有到期的后处理任务。"""
         for pending_key in ctx.due_keys:
             item = ctx.pending.get(pending_key)
-            if not item or self._should_skip_for_stop(item, pending_key, ctx):
+            if not item:
                 continue
-            if item.get("finalize_dead"):
-                self._handle_finalize_dead_item(item, pending_key, ctx)
+            item_drive_key = self._key_for(item.get("target_drive_key"))
+            if not self._load_drive(item_drive_key):
+                self._schedule_finalize_retry(item, ctx.now)
                 continue
-            if self._dispatch_offline_item(item, pending_key, ctx):
-                continue
-            self._organize_and_finalize_single_item(item, pending_key, ctx)
+            self._switch_ctx_drive(ctx, item_drive_key)
+            with self._drive_scope(item_drive_key):
+                if item.get("finalize_dead"):
+                    self._handle_finalize_dead_item(item, pending_key, ctx)
+                    continue
+                cached_path = item.get("postprocess_strm_path")
+                if cached_path and self._strm_file_ready(Path(cached_path)):
+                    media, media_data = self._restore_pending_media_context(item, pending_key)
+                    self._finalize_after_metadata(
+                        item, pending_key, item["file_name"],
+                        Path(cached_path), media, media_data, ctx,
+                    )
+                    continue
+                item.pop("postprocess_strm_path", None)
+                if self._should_skip_for_stop(item, pending_key, ctx):
+                    continue
+                if self._dispatch_offline_item(item, pending_key, ctx):
+                    continue
+                self._organize_and_finalize_single_item(item, pending_key, ctx)
+
+    @staticmethod
+    def _switch_ctx_drive(ctx: PostprocessBatchContext, drive_key: str) -> None:
+        """批次内切换目标网盘时，作废按路径缓存的目录快照。"""
+        previous = getattr(ctx, "active_drive_key", "")
+        if previous == drive_key:
+            return
+        ctx.active_drive_key = drive_key
+        if previous:
+            ctx.directory_snapshots.clear()
+            ctx.prepared_files.clear()
+            ctx.moved_files.clear()
+            ctx.hash_algorithms = None
 
     def _dispatch_offline_item(
             self, item: Dict[str, Any], pending_key: str, ctx: PostprocessBatchContext
@@ -2069,9 +2136,10 @@ class PostprocessService(OwnerDelegator):
                 self._postprocess_task_update(task_id, _postprocess_batch_active=True)
         groups: Dict[Tuple[Any, ...], List[ScrapeRequest]] = {}
         for request in requests:
-            groups.setdefault(
-                self._metadata_group_key(request.media, request.season), []
-            ).append(request)
+            group_key = self._metadata_group_key(request.media, request.season) + (
+                str((request.payload or {}).get("drive_key") or ""),
+            )
+            groups.setdefault(group_key, []).append(request)
         for group in groups.values():
             payloads = [r.payload for r in group if r.payload.get("file_name")]
             if payloads:
@@ -2081,6 +2149,7 @@ class PostprocessService(OwnerDelegator):
                     group[0].media,
                     season=group[0].season,
                     progress=self._batch_stage_reporter(task_ids, "scrape"),
+                    drive_key=str(payloads[0].get("drive_key") or ""),
                 )
 
     def _clear_batch_stage_counters(self, task_ids: List[str], stage: str) -> None:
@@ -2098,14 +2167,22 @@ class PostprocessService(OwnerDelegator):
         """批量刮削完成后，按原顺序统一登记各文件终态与完成状态。"""
         requests, ctx.commit_requests = ctx.commit_requests, []
         for request in requests:
-            self._finalize_ready_item(
-                request.item,
-                request.pending_key,
-                request.strm_path,
-                request.media,
-                request.media_data,
-                ctx,
-            )
+            item = request.item
+            key = self._key_for(item.get("target_drive_key"))
+            self._switch_ctx_drive(ctx, key)
+            with self._drive_scope(key):
+                if (
+                        item.get("postprocess_strm_path") and request.strm_path
+                        and not request.strm_path.with_suffix(".nfo").is_file()
+                ):
+                    logger.warning(f"夸克 NFO 尚未生成：{request.strm_path.name}")
+                    if not self._finalize_failure(item, request.pending_key):
+                        self._schedule_finalize_retry(item, ctx.now)
+                    continue
+                self._finalize_ready_item(
+                    item, request.pending_key, request.strm_path, request.media,
+                    request.media_data, ctx,
+                )
         # 登记阶段的进度即文件结算数，批次结束后清空本轮各阶段计数与批量态
         task_ids = self._batch_task_ids([r.item for r in requests])
         self._clear_batch_stage_counters(task_ids, "scrape")
@@ -2129,37 +2206,26 @@ class PostprocessService(OwnerDelegator):
     def _flush_batch_postprocess(self, ctx: PostprocessBatchContext) -> None:
         """批次后处理收尾：批量回收洗版旧文件、批量提交订阅集数、发送批次聚合通知。"""
         self._cleanup_staging_dirs(ctx)
-        if ctx.upgrade_delete_batch:
-            delete_ids = list(dict.fromkeys(
-                value["file_id"] for value in ctx.upgrade_delete_batch.values()
-            ))
-            deleted_ids = {
-                str(file_id) for file_id in
-                self._cloud_batch_mutations.delete_files(delete_ids)
-            }
-            for pending_key, value in ctx.upgrade_delete_batch.items():
-                item = value["item"]
-                if str(value["file_id"]) not in deleted_ids:
-                    self._schedule_finalize_retry(item, ctx.now)
-                    continue
-                item["upgrade_old_deleted"] = True
-                self._commit_single_item(
-                    item,
-                    pending_key,
-                    value["strm_path"],
-                    value["media"],
-                    value["media_data"],
-                    ctx,
-                )
-            success_count = len(deleted_ids & set(map(str, delete_ids)))
-            total_count = len(delete_ids)
-            logger.info(
-                f"洗版旧文件批量回收完成：成功 {success_count}/{total_count} 个"
-            )
-            if success_count < total_count:
-                logger.warning(
-                    f"洗版旧文件有 {total_count - success_count} 个回收失败，"
-                    "已保留后处理任务等待重试"
+        delete_groups: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        for pending_key, value in ctx.upgrade_delete_batch.items():
+            key = self._key_for(value["item"].get("target_drive_key"))
+            delete_groups.setdefault(key, {})[pending_key] = value
+        for key, group in delete_groups.items():
+            with self._drive_scope(key):
+                delete_ids = list(dict.fromkeys(value["file_id"] for value in group.values()))
+                deleted_ids = {str(file_id) for file_id in self._cloud_batch_mutations.delete_files(delete_ids)}
+                for pending_key, value in group.items():
+                    item = value["item"]
+                    if str(value["file_id"]) not in deleted_ids:
+                        self._schedule_finalize_retry(item, ctx.now)
+                        continue
+                    item["upgrade_old_deleted"] = True
+                    self._commit_single_item(
+                        item, pending_key, value["strm_path"], value["media"],
+                        value["media_data"], ctx,
+                    )
+                logger.info(
+                    f"{self._cloud_drive_name()}洗版旧文件回收：成功 {len(deleted_ids)}/{len(delete_ids)} 个"
                 )
 
         for batch in ctx.subscription_batches.values():
@@ -2290,7 +2356,7 @@ class PostprocessService(OwnerDelegator):
             return {"checked": 0, "completed": 0, "failed": 0, "pending": len(ctx.pending)}
 
         try:
-            self._execute_batch_cloud_mutations(ctx)
+            self._mutate_due_files_by_drive(ctx)
             self._process_due_items(ctx)
             self._run_metadata_requests(ctx)
             self._run_commit_requests(ctx)
@@ -2600,18 +2666,21 @@ class PostprocessService(OwnerDelegator):
             directory_snapshot: Optional[Any] = None,
     ) -> bool:
         """完成 Magnet 单个匹配文件的元数据刮削、STRM 生成与媒体服务器通知。"""
+        magnet_drive_key = self._key_for("")
         self._scrape_metadata(
             cloud_dir,
             target_name,
             mediainfo,
             season=season,
             episode=episode,
+            drive_key=magnet_drive_key,
         )
         strm_path = None
-        if self._strm_generate_enabled and self._strm_generator and self._local_resource_path:
+        if self._strm_enabled_for(magnet_drive_key):
             strm_path = self._generate_strm(
                 cloud_dir, target_name, target_file=target_file,
                 lookup_target=False, log_success=False,
+                drive_key=magnet_drive_key,
             )
             if strm_path:
                 if is_upgrade and mode != "coexist" and replace_item and directory_snapshot:

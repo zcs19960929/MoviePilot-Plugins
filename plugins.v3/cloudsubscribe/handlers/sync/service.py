@@ -2,6 +2,7 @@
 同步处理模块
 负责核心的同步逻辑：处理电影订阅、处理电视剧订阅
 """
+import contextlib
 import copy
 import hashlib
 import re
@@ -73,6 +74,7 @@ from ...core.media import (
     list_subscribes_by_tmdb_id,
     tmdb_id_of,
 )
+from ...core import policy as drive_policy
 from ...drive.scanner import get_driver_definitions
 from ...utils import StrmGenerator, StrmTemplateError
 from ...utils.cache import create_platform_ttl_cache
@@ -120,7 +122,7 @@ class SyncHandler:
     _SUBSCRIBE_DEFER_CACHE_TTL = 32 * 24 * 60 * 60
     _SUBSCRIBE_CALENDAR_CACHE_TTL = 26 * 60 * 60
     _NOTIFICATION_BATCH_WINDOW_SECONDS = 2
-    _CLOUD_MEDIA_ROOT = "/"
+    _CLOUD_MEDIA_ROOT_DEFAULT = "/"
     _OFFLINE_RESOURCE_URL_RE = re.compile(
         r"ed2k://\|file\|[^|\r\n]+\|\d+\|[0-9A-Fa-f]{32}"
         r"(?:\|(?:h|p)=[^|\r\n]+)*\|/|magnet:\?[^\s\r\n]+",
@@ -160,6 +162,11 @@ class SyncHandler:
         :param cloud_media_paths: 各网盘提供方的媒体库路径映射（可选）
         """
         self._plugin = plugin
+        # 驱动作用域状态：线程内切换，避免全局单值互相污染
+        self._scope_local = threading.local()
+        self._drive_cache: Dict[str, Any] = {}
+        self._strm_generators: Dict[str, Any] = {}
+        self._strm_generate_enabled = False
 
         def _get_val(name: str, default: Any = None) -> Any:
             if name in kwargs and kwargs[name] is not None:
@@ -419,22 +426,8 @@ class SyncHandler:
             StrmGenerator.DEFAULT_BASE_URL, StrmGenerator.DEFAULT_TEMPLATE
         )
         self._strm_generator = None
-        if self._strm_generate_enabled:
-            if not self._playback_reference:
-                logger.error(
-                    "当前网盘不支持播放引用，已停止直接生成 STRM"
-                )
-                self._strm_generate_enabled = False
-            else:
-                try:
-                    s_base_url, s_template = self._resolve_strm_target(_get_val)
-                    self._strm_generator = StrmGenerator(
-                        s_base_url,
-                        s_template,
-                        provider_variables=self._playback_reference.template_variables,
-                    )
-                except StrmTemplateError as error:
-                    logger.error(f"STRM 生成配置无效，已停止直接生成：{error}")
+        self._build_strm_generators(_get_val)
+        self._strm_generator = self._strm_generators.get(self._primary_key())
 
         media_server_refresh_enabled = bool(_get_val("media_server_refresh_enabled", False))
         media_servers = _get_val("media_servers", None)
@@ -576,6 +569,205 @@ class SyncHandler:
         if not self._cloud_drive or not self._cloud_drive.supports(capability):
             return None
         return self._cloud_drive.require(capability)
+
+    # ------------------------------------------------------------------
+    # 驱动作用域：让转存/整理/派生阶段可以按本次资源所属网盘切换运行态
+    # ------------------------------------------------------------------
+    @property
+    def _cloud_drive(self):
+        scoped = self._scoped_drive()
+        if scoped is not None:
+            return scoped
+        return self.__dict__.get("_primary_cloud_drive")
+
+    @_cloud_drive.setter
+    def _cloud_drive(self, value) -> None:
+        self._primary_cloud_drive = value
+
+    @property
+    def _CLOUD_MEDIA_ROOT(self) -> str:
+        key = self._scope_key()
+        if key:
+            path = self.__dict__.get("_cloud_media_paths", {}).get(key)
+            if path:
+                return path
+        return self.__dict__.get(
+            "_primary_media_root", self._CLOUD_MEDIA_ROOT_DEFAULT
+        )
+
+    @_CLOUD_MEDIA_ROOT.setter
+    def _CLOUD_MEDIA_ROOT(self, value) -> None:
+        self._primary_media_root = value
+
+    @property
+    def _cloud_transfer_path(self) -> str:
+        key = self._scope_key()
+        if key:
+            path = self.__dict__.get("_cloud_transfer_paths", {}).get(key)
+            if path:
+                return path
+        return self.__dict__.get("_primary_transfer_path", "/")
+
+    @_cloud_transfer_path.setter
+    def _cloud_transfer_path(self, value) -> None:
+        self._primary_transfer_path = value
+
+    @property
+    def _strm_generator(self):
+        key = self._scope_key()
+        if key:
+            generator = self.__dict__.get("_strm_generators", {}).get(key)
+            if generator is not None:
+                return generator
+        return self.__dict__.get("_primary_strm_generator")
+
+    @_strm_generator.setter
+    def _strm_generator(self, value) -> None:
+        self._primary_strm_generator = value
+
+    def _scope_key(self) -> str:
+        scope = self.__dict__.get("_scope_local")
+        return str(getattr(scope, "key", "") or "").strip().lower()
+
+    def _primary_key(self) -> str:
+        drive = self.__dict__.get("_primary_cloud_drive")
+        return str(getattr(drive, "key", "") or "").strip().lower()
+
+    def _key_for(self, drive_key: Any = "") -> str:
+        """显式 key 优先，其次当前作用域，最后主网盘。"""
+        key = str(drive_key or "").strip().lower()
+        if key:
+            return key
+        return self._scope_key() or self._primary_key()
+
+    def _subscription_drive_keys(self) -> Tuple[str, ...]:
+        """订阅需核对当前盘和已接入的直存网盘。"""
+        primary = self._primary_key()
+        keys = [primary] if primary else []
+        if drive_policy.follow_source():
+            for key in drive_policy.STRM_ROUTES:
+                if key != primary and self._load_drive(key) is not None:
+                    keys.append(key)
+        return tuple(keys)
+
+    def _load_drive(self, key: str):
+        """按 key 取网盘提供方（带缓存）。"""
+        key = str(key or "").strip().lower()
+        if not key:
+            return None
+        cache = self.__dict__.setdefault("_drive_cache", {})
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        registry = self.__dict__.get("_cloud_drive_registry")
+        drive = None
+        if registry is not None:
+            try:
+                drive = registry.get(key)
+            except Exception:
+                drive = None
+        if drive is None and key == self._primary_key():
+            drive = self.__dict__.get("_primary_cloud_drive")
+        if drive is not None:
+            cache[key] = drive
+        return drive
+
+    def _scoped_drive(self):
+        key = self._scope_key()
+        if not key:
+            return None
+        return self._load_drive(key)
+
+    def _media_root_for(self, drive_key: Any = "") -> str:
+        key = self._key_for(drive_key)
+        if key and key != self._primary_key():
+            path = self.__dict__.get("_cloud_media_paths", {}).get(key)
+            if path:
+                return path
+        return self.__dict__.get(
+            "_primary_media_root", self._CLOUD_MEDIA_ROOT_DEFAULT
+        )
+
+    def _transfer_path_for(self, drive_key: Any = "") -> str:
+        key = self._key_for(drive_key)
+        if key and key != self._primary_key():
+            path = self.__dict__.get("_cloud_transfer_paths", {}).get(key)
+            if path:
+                return path
+        return self.__dict__.get("_primary_transfer_path", "/")
+
+    @contextlib.contextmanager
+    def _drive_scope(self, drive_key: Any = ""):
+        """临时把运行态切到指定网盘；主网盘或未知网盘时为空操作。"""
+        key = self._key_for(drive_key)
+        if (
+                not key
+                or self._load_drive(key) is None
+        ):
+            yield
+            return
+        scope = self.__dict__.get("_scope_local")
+        if scope is None:
+            yield
+            return
+        previous = getattr(scope, "key", "")
+        scope.key = key
+        try:
+            yield
+        finally:
+            scope.key = previous
+
+    def _resolve_target_key_for_resource(
+            self,
+            resource: Optional[Dict[str, Any]] = None,
+            share_url: str = "",
+            source: Optional[CloudDriveProvider] = None,
+    ) -> str:
+        """解析本次资源应落盘的网盘：显式指定 > 分享源 > 主网盘。"""
+        payload = resource or {}
+        explicit = str(
+            payload.get("target_cloud") or payload.get("target_provider") or ""
+        ).strip().lower()
+        # _manual 只表示「手动提交的资源」，不等于「要求跨盘」；
+        # 跨盘仅由 is_cross 显式声明，或 target_cloud 与主盘不同来体现。
+        explicit_cross = bool(payload.get("is_cross"))
+        source_key = str(getattr(source, "key", "") or "")
+        url = str(share_url or "")
+        if not source_key and url and not self._is_offline_url(url):
+            provider = self._resource_provider_for_url(url)
+            source_key = str(getattr(provider, "key", "") or "")
+        return drive_policy.resolve_target_key(
+            source_key=source_key,
+            active_key=self._primary_key(),
+            explicit_target=explicit,
+            explicit_cross=explicit_cross,
+        )
+
+    def _strm_generator_for(self, drive_key: Any = ""):
+        key = self._key_for(drive_key)
+        if not key:
+            return None
+        return getattr(self, "_strm_generators", {}).get(key)
+
+    def _strm_enabled_for(self, drive_key: Any = "") -> bool:
+        key = self._key_for(drive_key)
+        if not key:
+            return False
+        if not getattr(self, "_strm_generate_enabled", False):
+            return False
+        if not getattr(self, "_local_resource_path", ""):
+            return False
+        if self._strm_generator_for(key) is None:
+            return False
+        return drive_policy.strm_enabled(key, True)
+
+    def _scrape_enabled_for(self, drive_key: Any = "") -> bool:
+        key = self._key_for(drive_key)
+        return drive_policy.scrape_enabled(
+            key,
+            getattr(self, "_nfo_scrape_enabled", False),
+            getattr(self, "_image_scrape_enabled", False),
+        )
 
     def clear_runtime_cache(self) -> Dict[str, int]:
         """清空同步过程中可重建的计算缓存。"""
@@ -800,6 +992,40 @@ class SyncHandler:
             track_subscription: bool = True,
             transient_target: bool = False,
     ) -> List[Dict[str, Any]]:
+        """按分享所属网盘切换运行态后执行批次转存。"""
+        groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        for item in matched_items:
+            url = str(item["file"].get("url") or share_url)
+            target_key = self._resolve_target_key_for_resource(item.get("resource"), url)
+            item["target_drive_key"] = target_key
+            groups.setdefault((url, target_key), []).append(item)
+
+        results = []
+        for (url, target_key), items in groups.items():
+            if self._stop_requested():
+                break
+            if not self._load_drive(target_key):
+                logger.warning(f"转存目标网盘 {target_key} 未就绪")
+                continue
+            with self._drive_scope(target_key):
+                results.extend(self._transfer_episode_batch_inner(
+                    items, url, mediainfo, subscribe, season, sub_key,
+                    track_subscription=track_subscription,
+                    transient_target=transient_target,
+                ))
+        return results
+
+    def _transfer_episode_batch_inner(
+            self,
+            matched_items: List[Dict[str, Any]],
+            share_url: str,
+            mediainfo: MediaInfo,
+            subscribe,
+            season: int,
+            sub_key: str,
+            track_subscription: bool = True,
+            transient_target: bool = False,
+    ) -> List[Dict[str, Any]]:
         """执行一个剧集转存批次及对应后处理。"""
         selected_items = list(matched_items or [])
         if not selected_items:
@@ -832,15 +1058,14 @@ class SyncHandler:
             )
             if not cloud_resource:
                 self._ensure_share_transfer_available(provider_key)
-            # 手动资源标记保存在匹配项的 resource 元数据中；这里不能引用不存在的 resources。
+            # 只有用户明确要求跨盘（is_cross / target_cloud）才算跨盘批次；
+            # source=manual、_manual 仅代表手动提交，仍跟随分享所属网盘。
             is_manual_cross = any(
                 bool(
-                    (item.get("resource") or {}).get("source") == "manual"
-                    or (item.get("resource") or {}).get("is_cross")
-                    or (item.get("resource") or {}).get("_manual")
-                    or item.get("source") == "manual"
+                    (item.get("resource") or {}).get("is_cross")
+                    or (item.get("resource") or {}).get("target_cloud")
                     or item.get("is_cross")
-                    or item.get("_manual")
+                    or item.get("target_cloud")
                 )
                 for item in selected_items
             )
@@ -1139,6 +1364,8 @@ class SyncHandler:
                             or item["file"]["name"]
                     ),
                     "source_sha1": item["file"].get("sha1"),
+                    "source_file_name": item["file"]["name"],
+                    "target_drive_key": item["target_drive_key"],
                     "file_size": item["file"].get("size") or 0,
                     "success_episodes": item.get(
                         "success_episodes",
@@ -1198,6 +1425,58 @@ class SyncHandler:
             })
         return results
 
+    def _build_strm_generators(self, get_val) -> None:
+        """按策略为需要生成 STRM 的网盘分别构建生成器。
+
+        单个网盘模板校验失败只关闭该网盘，不影响其余网盘。
+        """
+        self._strm_generators = {}
+        if not self._strm_generate_enabled:
+            logger.info("STRM 生成总开关已关闭")
+            return
+        try:
+            port = int(get_val("strm_proxy_port", 0) or 0)
+        except (TypeError, ValueError):
+            port = 0
+        configured_template = get_val(
+            "strm_url_template", StrmGenerator.DEFAULT_TEMPLATE
+        )
+        configured_route = get_val("strm_proxy_route", "")
+        base_url = get_val("strm_base_url", StrmGenerator.DEFAULT_BASE_URL)
+        enabled = []
+        for key in drive_policy.strm_drive_keys(self._primary_key()):
+            drive = self._load_drive(key)
+            if not drive:
+                logger.warning(f"STRM 生成跳过 {key}：网盘未注册或未配置账号")
+                continue
+            if not drive.supports(CloudDriveCapability.PLAYBACK_REFERENCE):
+                logger.warning(f"STRM 生成跳过 {key}：该网盘不支持播放引用")
+                continue
+            template = drive_policy.strm_template(key, configured_template)
+            route = StrmGenerator.proxy_route_segment(
+                drive_policy.strm_route(key, configured_route)
+            )
+            try:
+                self._strm_generators[key] = StrmGenerator(
+                    StrmGenerator.resolve_base_url(base_url, template, port),
+                    template,
+                    provider_variables=drive.require(
+                        CloudDriveCapability.PLAYBACK_REFERENCE
+                    ).template_variables,
+                )
+                enabled.append(f"{key}:/{route}")
+            except StrmTemplateError as error:
+                logger.error(f"{key} 的 STRM 模板无效，仅跳过该网盘：{error}")
+        if enabled:
+            logger.info(f"已启用 STRM 的网盘：{', '.join(enabled)}")
+            if bool(get_val("strm_proxy_enabled", False)):
+                logger.info(
+                    f"STRM 播放代理已启用（端口={port or '未配置'}，"
+                    f"路由段/网盘={', '.join(enabled)}）"
+                )
+        else:
+            logger.info("没有网盘需要生成 STRM，派生文件全部跳过")
+
     def _resolve_strm_target(self, get_val) -> Tuple[str, str]:
         """STRM 基址与模板：模板始终取自配置，代理端口按模板需要自动补全。"""
         template = get_val("strm_url_template", StrmGenerator.DEFAULT_TEMPLATE)
@@ -1224,11 +1503,30 @@ class SyncHandler:
             target_file: Optional[CloudFile] = None,
             lookup_target: bool = True,
             log_success: bool = True,
+            drive_key: Any = "",
+    ) -> Optional[Path]:
+        """按目标网盘生成 STRM；未启用 STRM 的网盘直接跳过。"""
+        key = self._key_for(drive_key)
+        with self._drive_scope(key):
+            return self._generate_strm_inner(
+                cloud_dir, file_name, target_file, lookup_target, log_success, key
+            )
+
+    def _generate_strm_inner(
+            self,
+            cloud_dir: str,
+            file_name: str,
+            target_file: Optional[CloudFile] = None,
+            lookup_target: bool = True,
+            log_success: bool = True,
+            drive_key: str = "",
     ) -> Optional[Path]:
         """使用网盘提供方的播放引用值生成 STRM。"""
-        if not self._strm_generate_enabled:
+        key = self._key_for(drive_key)
+        if not self._strm_enabled_for(key):
             return None
-        if not self._strm_generator:
+        generator = self._strm_generator_for(key)
+        if not generator:
             return None
         if not self._local_resource_path:
             logger.warning("已启用 STRM 直接生成，但未配置本地/挂载媒体根路径")
@@ -1247,9 +1545,9 @@ class SyncHandler:
             return None
         template_values = self._playback_reference.reference_values(target_file)
         try:
-            strm_path, content = self._strm_generator.write(
+            strm_path, content = generator.write(
                 local_root=self._local_resource_path,
-                cloud_root=self._CLOUD_MEDIA_ROOT,
+                cloud_root=self._media_root_for(key),
                 cloud_dir=cloud_dir,
                 file_name=file_name,
                 template_values=template_values,
@@ -1269,42 +1567,48 @@ class SyncHandler:
             season: Optional[int] = None,
             episode: Optional[int] = None,
             progress: Optional[Callable[[int, int, str], None]] = None,
+            drive_key: Any = "",
     ) -> Optional[Path]:
         """在最终分类路径补齐元数据；失败不影响网盘文件处理。"""
+        key = self._key_for(drive_key)
+        if not self._scrape_enabled_for(key):
+            logger.debug(f"元数据刮削跳过：{key or '未知网盘'} 未在刮削白名单内")
+            return None
         if not self._metadata_scraper or not self._local_resource_path:
             return None
         try:
-            mapped_path = self._path_mapper.local_path(
-                local_root=self._local_resource_path,
-                cloud_root=self._CLOUD_MEDIA_ROOT,
-                cloud_dir=cloud_dir,
-                file_name=file_name,
-            )
-            media_path = mapped_path.with_suffix(Path(file_name).suffix)
-            scrape_items = self._metadata_scraper.filter_missing_items([{
-                "media_path": media_path,
-                "season": season,
-                "episode": episode,
-            }], mediainfo)
-            if not scrape_items:
-                logger.debug(f"跳过元数据刮削：{media_path.parent}，NFO 和图片均已存在")
-                return media_path
-            logger.info(
-                f"开始元数据刮削：{media_path}，"
-                f"NFO={'是' if self._nfo_scrape_enabled else '否'}，"
-                f"图片={'是' if self._image_scrape_enabled else '否'}"
-            )
-            created = self._metadata_scraper.scrape_batch(
-                scrape_items, mediainfo, progress
-            )
-            if created:
-                logger.info(f"元数据刮削完成：{media_path.parent}，新增 {created} 个文件")
-            else:
-                logger.info(
-                    f"元数据刮削完成但无新增文件：{media_path.parent}，"
-                    f"目标文件可能已存在或 TMDB 未返回内容"
+            with self._drive_scope(key):
+                mapped_path = self._path_mapper.local_path(
+                    local_root=self._local_resource_path,
+                    cloud_root=self._media_root_for(key),
+                    cloud_dir=cloud_dir,
+                    file_name=file_name,
                 )
-            return media_path
+                media_path = mapped_path.with_suffix(Path(file_name).suffix)
+                scrape_items = self._metadata_scraper.filter_missing_items([{
+                    "media_path": media_path,
+                    "season": season,
+                    "episode": episode,
+                }], mediainfo)
+                if not scrape_items:
+                    logger.debug(f"跳过元数据刮削：{media_path.parent}，NFO 和图片均已存在")
+                    return media_path
+                logger.info(
+                    f"开始元数据刮削：{media_path}，"
+                    f"NFO={'是' if self._nfo_scrape_enabled else '否'}，"
+                    f"图片={'是' if self._image_scrape_enabled else '否'}"
+                )
+                created = self._metadata_scraper.scrape_batch(
+                    scrape_items, mediainfo, progress
+                )
+                if created:
+                    logger.info(f"元数据刮削完成：{media_path.parent}，新增 {created} 个文件")
+                else:
+                    logger.info(
+                        f"元数据刮削完成但无新增文件：{media_path.parent}，"
+                        f"目标文件可能已存在或 TMDB 未返回内容"
+                    )
+                return media_path
         except Exception as error:
             logger.warning(f"元数据刮削失败：{file_name}，{error}")
             return None
@@ -1315,8 +1619,12 @@ class SyncHandler:
             mediainfo: MediaInfo,
             season: Optional[int] = None,
             progress: Optional[Callable[[int, int, str], None]] = None,
+            drive_key: Any = "",
     ) -> int:
         """按一次转存批次刮削，避免重复请求剧根与季元数据。"""
+        key = self._key_for(drive_key)
+        if not self._scrape_enabled_for(key):
+            return 0
         if not self._metadata_scraper or not self._local_resource_path or not items:
             return 0
         scrape_items = []
@@ -1324,7 +1632,7 @@ class SyncHandler:
             for item in items:
                 mapped_path = self._path_mapper.local_path(
                     local_root=self._local_resource_path,
-                    cloud_root=self._CLOUD_MEDIA_ROOT,
+                    cloud_root=self._media_root_for(key),
                     cloud_dir=item["cloud_dir"],
                     file_name=item["file_name"],
                 )
@@ -1591,14 +1899,18 @@ class SyncHandler:
             mediainfo: Optional[Any] = None,
             subscribe: Optional[Any] = None,
     ) -> List[int]:
-        """过滤掉当前已有未完成离线任务的目标集数，防止并发重复提交下载。"""
+        """排除已有下载或转存后处理任务的集数。"""
         reserved: Set[int] = set()
-        target_season = str(season or "").strip()
+        target_season = str(season if season is not None else "").strip()
         for item in (pending or {}).values():
-            item_season = str(item.get("season") or "").strip()
+            item_season = str(item.get("season") if item.get("season") is not None else "").strip()
             if item_season == target_season and not item.get("upgrade"):
                 if cls._is_same_media_target(item, mediainfo=mediainfo, subscribe=subscribe, subscribe_id=subscribe_id):
-                    for value in item.get("target_episodes") or []:
+                    episodes = (
+                        item.get("target_episodes") or item.get("notification_episodes")
+                        or item.get("success_episodes") or []
+                    )
+                    for value in episodes:
                         try:
                             num = int(value)
                             if num > 0:
@@ -2140,6 +2452,8 @@ class SyncHandler:
             upgrade_old_size: int = 0,
             subtitles: Optional[List[Dict[str, Any]]] = None,
             skip_history: bool = False,
+            target_drive_key: str = "",
+            source_file_name: str = "",
     ) -> Dict[str, Any]:
         """构造单个后处理记录；单项和批量入口共用同一字段规则。"""
         current = current or {}
@@ -2169,10 +2483,24 @@ class SyncHandler:
             "pending_key": pending_key,
             "task_type": task_type,
             "task_id": pending_task_id,
+            # 目标盘必须落地，否则后处理作用域会回落主盘（115），
+            # 从而在 115 里找夸克路径、永远定位不到文件。
+            "target_drive_key": (
+                str(target_drive_key or current.get("target_drive_key") or "")
+                or str(
+                    getattr(self._resource_provider_for_url(share_url), "key", "")
+                    or ""
+                )
+                or str(getattr(self._cloud_drive, "key", "") or "")
+            ),
             "source_sha1": source_hash,
             "share_url": share_url,
             "cloud_dir": cloud_dir,
             "file_name": file_name,
+            # 原始文件名：转存阶段保留分享内名称，后处理定位网盘文件时必须一起匹配
+            "source_file_name": str(
+                source_file_name or current.get("source_file_name") or ""
+            ),
             "staging_dir": staging_dir,
             "staging_name": staging_name,
             "file_size": int(file_size or current.get("file_size") or 0),
@@ -2278,6 +2606,7 @@ class SyncHandler:
             transient_target: bool = False,
             target_subscribe: Optional[Dict[str, Any]] = None,
             skip_history: bool = False,
+            target_drive_key: str = "",
     ) -> str:
         item = {
             "result_key": "single",
@@ -2298,6 +2627,7 @@ class SyncHandler:
             "upgrade_old_size": upgrade_old_size,
             "subtitles": subtitles or [],
             "skip_history": skip_history,
+            "target_drive_key": target_drive_key,
         }
         result = self._queue_file_finalize_batch(
             items=[item],
@@ -2345,7 +2675,9 @@ class SyncHandler:
             transient_target: bool = False,
             target_subscribe: Optional[Dict[str, Any]] = None,
             skip_history: bool = False,
+            drive_key: Any = "",
     ) -> Tuple[Optional[Path], str]:
+        key = self._key_for(drive_key)
         strm_path = None
         if not staging_dir:
             strm_path = self._generate_strm(
@@ -2354,6 +2686,7 @@ class SyncHandler:
                 target_file=target_file,
                 lookup_target=lookup_target,
                 log_success=log_success,
+                drive_key=key,
             )
             self._scrape_metadata(
                 cloud_dir,
@@ -2361,6 +2694,7 @@ class SyncHandler:
                 mediainfo,
                 season=season,
                 episode=next(iter(notification_episodes or success_episodes or []), None),
+                drive_key=key,
             )
         if strm_path:
             return strm_path, ""
@@ -2388,6 +2722,7 @@ class SyncHandler:
             transient_target=transient_target,
             target_subscribe=target_subscribe,
             skip_history=skip_history,
+            target_drive_key=key,
         )
         return None, pending_key
 
@@ -2452,6 +2787,9 @@ class SyncHandler:
                     notification_episodes=item.get("notification_episodes"),
                     season=season,
                     sub_key=sub_key,
+                    source_file_name=str(
+                        item.get("source_file_name") or item.get("staging_name") or ""
+                    ),
                     upgrade=bool(item.get("upgrade")),
                     upgrade_mode=item.get("upgrade_mode") or "",
                     upgrade_old_cloud_dir=item.get("upgrade_old_cloud_dir") or "",
@@ -2462,7 +2800,10 @@ class SyncHandler:
                     transient_target=transient_target,
                     target_subscribe=target_subscribe,
                     skip_history=bool(item.get("skip_history")),
+                    target_drive_key=str(item.get("target_drive_key") or ""),
                 )
+                if item.get("postprocess_strm_path"):
+                    pending[pending_key]["postprocess_strm_path"] = item["postprocess_strm_path"]
                 result[str(item["result_key"])] = pending_key
             if result:
                 self._save_offline_pending(pending)
@@ -2499,7 +2840,7 @@ class SyncHandler:
         items = list(items or [])
         generated = 0
         queued_items: List[Dict[str, Any]] = []
-        ready_items: List[Dict[str, Any]] = []
+        ready_items: Dict[str, List[Dict[str, Any]]] = {}
         organize_enabled = getattr(self, "_organize_after_transfer", True)
         strm_task_ids = self._batch_task_ids(items)
         strm_report = (
@@ -2509,6 +2850,7 @@ class SyncHandler:
             if strm_report:
                 strm_report(index - 1, len(items))
             result_key = str(item["result_key"])
+            item_drive_key = self._key_for(item.get("target_drive_key"))
             staging_dir = str(item.get("staging_dir") or "").rstrip("/")
             cloud_dir = str(item.get("cloud_dir") or "").rstrip("/")
             if not organize_enabled or (staging_dir and staging_dir != cloud_dir):
@@ -2516,24 +2858,38 @@ class SyncHandler:
                 continue
             cloud_dir = item["cloud_dir"]
             file_name = item["file_name"]
-            target_file = self._cloud_query.get_cached_file(
-                cloud_dir, file_name
-            )
-            strm_path = self._generate_strm(
-                cloud_dir,
-                file_name,
-                target_file=target_file,
-                lookup_target=False,
-                log_success=False,
-            )
-            ready_items.append(item)
+            with self._drive_scope(item_drive_key):
+                target_file = self._cloud_query.get_cached_file(
+                    cloud_dir, file_name
+                )
+                strm_path = self._generate_strm(
+                    cloud_dir,
+                    file_name,
+                    target_file=target_file,
+                    lookup_target=False,
+                    log_success=False,
+                    drive_key=item_drive_key,
+                )
             if strm_path:
+                ready_items.setdefault(item_drive_key, []).append(item)
                 results[result_key] = (strm_path, "")
                 generated += 1
             else:
                 queued_items.append(item)
-        if organize_enabled:
-            self._scrape_metadata_batch(ready_items, mediainfo, season=season)
+        for drive_key, items_for_drive in ready_items.items():
+            self._scrape_metadata_batch(
+                items_for_drive, mediainfo, season=season, drive_key=drive_key,
+            )
+            if drive_key != "quark" or not self._nfo_scrape_enabled:
+                continue
+            for item in items_for_drive:
+                result_key = str(item["result_key"])
+                path, _ = results[result_key]
+                if not path.with_suffix(".nfo").is_file():
+                    item["postprocess_strm_path"] = str(path)
+                    queued_items.append(item)
+                    generated -= 1
+
         pending_keys = self._queue_file_finalize_batch(
             queued_items,
             mediainfo,
@@ -2772,6 +3128,27 @@ class SyncHandler:
                 logger.debug(f"清理源盘跨盘临时文件失败：{error}")
 
     def _transfer_file(
+            self, share_url: str, file_item: Dict[str, Any], save_path: str,
+            target_name: str, source_sha1: str = "",
+            parent_task_id: str = "",
+            stop_requested: Optional[Callable[[], bool]] = None,
+            media_type: str = "",
+            target_drive_key: Any = "",
+    ) -> bool:
+        key = self._key_for(target_drive_key)
+        with self._drive_scope(key):
+            return self._transfer_file_inner(
+                share_url,
+                file_item,
+                save_path,
+                target_name,
+                source_sha1=source_sha1,
+                parent_task_id=parent_task_id,
+                stop_requested=stop_requested,
+                media_type=media_type,
+            )
+
+    def _transfer_file_inner(
             self, share_url: str, file_item: Dict[str, Any], save_path: str,
             target_name: str, source_sha1: str = "",
             parent_task_id: str = "",
@@ -3044,3 +3421,56 @@ class SyncHandler:
                 logger.debug(traceback.format_exc())
 
         return completed_count
+
+
+def _scoped_service_property(attr_name: str, capability):
+    """构造按驱动作用域解析的网盘服务属性。
+
+    未进入作用域（或作用域等于主网盘）时返回初始化时绑定的默认服务，
+    保证 ``TRANSFER_TARGET_MODE="fixed"`` 时行为与上游完全一致。
+    """
+    default_name = f"_default{attr_name}"
+
+    def _getter(self):
+        key = self._scope_key()
+        if key and key != self._primary_key():
+            drive = self._load_drive(key)
+            if drive is None:
+                return None
+            if not drive.supports(capability):
+                return None
+            try:
+                return drive.require(capability)
+            except Exception:
+                return None
+        return self.__dict__.get(default_name)
+
+    def _setter(self, value):
+        self.__dict__[default_name] = value
+
+    return property(_getter, _setter)
+
+
+_SCOPED_SERVICE_CAPABILITIES = {
+    "_cloud_auth": "AUTHENTICATION",
+    "_cloud_account": "ACCOUNT",
+    "_share_transfer": "SHARE_TRANSFER",
+    "_offline_download": "OFFLINE_DOWNLOAD",
+    "_cloud_directories": "DIRECTORY_READ",
+    "_cloud_query": "FILE_QUERY",
+    "_cloud_mutations": "FILE_MUTATION",
+    "_checksum_rename": "CHECKSUM_RENAME",
+    "_cloud_batch_mutations": "BATCH_FILE_MUTATION",
+    "_playback_reference": "PLAYBACK_REFERENCE",
+    "_offline_tasks": "OFFLINE_TASKS",
+    "_cloud_upload": "LOCAL_UPLOAD",
+}
+
+for _attr_name, _capability_name in _SCOPED_SERVICE_CAPABILITIES.items():
+    setattr(
+        SyncHandler,
+        _attr_name,
+        _scoped_service_property(
+            _attr_name, getattr(CloudDriveCapability, _capability_name)
+        ),
+    )

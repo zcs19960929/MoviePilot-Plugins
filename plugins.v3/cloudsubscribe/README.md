@@ -42,3 +42,9 @@ cloudsubscribe/
 CloudSubscribe_v<version>
 cloudsubscribe_v<version>.zip
 ```
+
+## 双网盘订阅与夸克入库
+
+内置 Trakt 同步使用原有插件数据目录中的 Trakt 授权，每 15 分钟向 MoviePilot 添加待看订阅。115 与夸克的分享分别转存并整理到各自配置的目录。115 由 Drivemby 读取，夸克的 STRM 使用本插件播放代理的 `/q/<file_id>`。
+
+在 MoviePilot 的配置页启用 STRM、NFO 和播放代理，填写 Jellyfin 可访问的代理地址，并将 MoviePilot 的本地媒体目录映射为 Jellyfin 中同一目录。对已经转存的夸克目录，先调用 `/strm/scan`，再调用 `/strm/rebuild`。两者均接收 `{"drive_key":"quark","cloud_path":"/已确认的夸克媒体目录","overwrite":"stale"}`。旧的 115 STRM 保留原文件。

@@ -322,7 +322,10 @@ class SyncRuntimeService(OwnerDelegator):
         if not (
                 sync_handler
                 and bool(getattr(sync_handler, "_strm_generate_enabled", False))
-                and getattr(sync_handler, "_strm_generator", None)
+                and (
+                        getattr(sync_handler, "_strm_generator", None)
+                        or getattr(sync_handler, "_strm_generators", None)
+                )
                 and getattr(sync_handler, "_local_resource_path", None)
         ):
             disabled_postprocess_steps.add("strm")

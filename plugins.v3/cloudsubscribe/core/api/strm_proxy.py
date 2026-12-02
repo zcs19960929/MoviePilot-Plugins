@@ -4,6 +4,7 @@ import json
 import re
 import socket
 import sys
+import threading
 import time
 import types
 from io import BytesIO
@@ -21,6 +22,7 @@ from app.log import logger
 from starlette import status
 
 from .. import CloudDriveCapability, CloudFile, OwnerDelegator
+from ..policy import STRM_ROUTES, drive_for_route
 from ...utils.strm import StrmGenerator
 
 
@@ -31,6 +33,9 @@ _RELAY_ATTEMPTS = 3                 # 同一偏移的首次尝试 + 重试次数
 _RELAY_RETRY_BUDGET = 8.0           # 重试墙钟预算（秒），避免触顶播放器/ffprobe 超时
 _RELAY_RETRY_BACKOFF = (0.5, 1.0, 2.0)
 _RELAY_REFRESH_STATUS = frozenset({401, 403, 404, 410, 412})  # 直链失效：重新取链
+
+# 所有网盘共用的 STRM 路由段：/d/<标识>（115）与 /q/<标识>（夸克）都要能进入代理逻辑
+_ROUTE_SEGMENTS = frozenset(STRM_ROUTES.values())
 _RELAY_RETRY_STATUS = frozenset({429, 500, 502, 503, 504})    # 瞬时错误：退避重试
 _RELAY_MAX_REFRESHS = 2             # 单条响应最多重新取链次数，避免重取链风暴
 _RELAY_PREFETCH_ITEMS = 8           # 预取缓冲的队列深度（片），隔离上游抖动与客户端消费速度差
@@ -762,14 +767,17 @@ class StrmProxyApi(OwnerDelegator):
         """按参数解析文件；需要认证头的网盘走中转，其余网盘继续跳转。"""
         if not self._proxy_enabled:
             return error_result("STRM 播放代理未启用", status.HTTP_503_SERVICE_UNAVAILABLE)
+        self._set_request_drive_key(str(params.get("_drive") or ""))
         downloader = self._file_downloader()
         if not downloader:
             return error_result("当前网盘不支持直链解析", status.HTTP_503_SERVICE_UNAVAILABLE)
         file_item = self._resolve_file(params)
         if not file_item:
             return error_result("未找到目标文件", status.HTTP_404_NOT_FOUND)
-        drive_key = str(getattr(self, "_cloud_drive_key", "") or
-                        (getattr(self, "_applied_config", None) or {}).get("cloud_drive", ""))
+        drive_key = self._current_request_drive_key() or str(
+            getattr(self, "_cloud_drive_key", "") or
+            (getattr(self, "_applied_config", None) or {}).get("cloud_drive", "")
+        )
         file_key = (drive_key, str(getattr(file_item, "id", "") or ""))
         cached = _tail_cache().hit(file_key, str(method).upper(), request_headers)
         if cached is not None:
@@ -877,7 +885,12 @@ class StrmProxyApi(OwnerDelegator):
     def short_params(self, path: str, query: Any = None) -> Dict[str, str]:
         """把短链 ``/d/<标识>``（含 CloudDrive2 风格 ``?/<文件名>``）解析为查询参数。"""
         params = {str(key): str(value) for key, value in dict(query or {}).items()}
+        params.pop("_drive", None)
         raw = unquote(urlparse(str(path or "")).path).strip("/")
+        raw = self._consume_route(raw)
+        drive_key = self._current_request_drive_key()
+        if drive_key:
+            params["_drive"] = drive_key
         segment = self.route_segment()
         if raw == segment:
             raw = ""
@@ -891,6 +904,45 @@ class StrmProxyApi(OwnerDelegator):
             if name:
                 params["name"] = name
         return params
+
+    def _consume_route(self, raw: str) -> str:
+        """识别路径首段是否为其他网盘的路由段，并记录本次请求的目标网盘。"""
+        first, separator, rest = str(raw or "").partition("/")
+        known_routes = set(STRM_ROUTES.values())
+        if first and first in known_routes:
+            self._set_request_drive_key(drive_for_route(first, ""))
+            return rest if separator else ""
+        self._set_request_drive_key("")
+        return raw
+
+    @staticmethod
+    def _route_local() -> threading.local:
+        local = getattr(StrmProxyApi, "_route_local_store", None)
+        if local is None:
+            local = threading.local()
+            StrmProxyApi._route_local_store = local
+        return local
+
+    def _set_request_drive_key(self, key: str) -> None:
+        self._route_local().key = str(key or "").strip().lower()
+
+    def _current_request_drive_key(self) -> str:
+        return str(getattr(self._route_local(), "key", "") or "").strip().lower()
+
+    def _drive_for_request(self):
+        """本次请求的目标网盘；未指定时回落插件当前网盘。"""
+        key = self._current_request_drive_key()
+        if key:
+            registry = getattr(self, "_cloud_drive_registry", None)
+            if registry is not None:
+                try:
+                    drive = registry.get(key)
+                    if drive is not None:
+                        return drive
+                except KeyError:
+                    return None
+            return None
+        return getattr(self, "_cloud_drive", None)
 
     @classmethod
     def _name_from_query_keys(cls, params: Mapping[str, str]) -> str:
@@ -932,8 +984,8 @@ class StrmProxyApi(OwnerDelegator):
         return str(getattr(reference, "proxy_identifier", "") or "").strip()
 
     def _capability(self, capability: CloudDriveCapability) -> Any:
-        """从当前网盘提供方取能力对象，插件级缓存不可用时也能工作。"""
-        drive = getattr(self, "_cloud_drive", None)
+        """从当前请求对应的网盘提供方取能力对象，插件级缓存不可用时也能工作。"""
+        drive = self._drive_for_request()
         if not drive or not drive.supports(capability):
             return None
         try:
@@ -1106,7 +1158,16 @@ class StrmProxyServer:
                 parsed = urlparse(self.path)
                 segment = server._api.route_segment()
                 first = parsed.path.strip("/").split("/", 1)[0]
-                if first == segment:
+                if first in ("healthz", "health"):
+                    # 存活探测：不触碰网盘，供反向代理与发布流程确认监听正常
+                    result = ProxyResult(
+                        status_code=200,
+                        headers={"Content-Type": "text/plain; charset=utf-8"},
+                        body=b"ok",
+                    )
+                elif first == segment or first in _ROUTE_SEGMENTS:
+                    # 放行所有已知网盘路由段（如 115 的 d、夸克的 q），
+                    # 由 handle_request 内的 _consume_route 决定本次请求的目标网盘。
                     result = server._api.handle_request(
                         server._api.short_params(parsed.path, _query_pairs(parsed.query)),
                         method,

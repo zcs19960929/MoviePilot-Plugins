@@ -703,22 +703,41 @@ class SyncNamingService(OwnerDelegator):
             total_episode: int,
     ) -> Tuple[bool, Set[int], str]:
         """扫描平台规则生成的网盘季目录；目录不存在时不创建。"""
-        valid, episode_files, cloud_path = self._scan_cloud_resource_episode_files(
-            subscribe=subscribe,
-            mediainfo=mediainfo,
-            season=season,
-            start_episode=start_episode,
-            total_episode=total_episode,
-        )
-        drive_name = self._cloud_drive_name()
-        label = f"{drive_name}媒体路径 {cloud_path}" if cloud_path else f"{drive_name}媒体路径"
-        return valid, set(episode_files), label
+        complete = True
+        episodes: Set[int] = set()
+        locations = []
+        for key in self._subscription_drive_keys():
+            with self._drive_scope(key):
+                valid, episode_files, cloud_path = self._scan_cloud_resource_episode_files(
+                    subscribe=subscribe, mediainfo=mediainfo, season=season,
+                    start_episode=start_episode, total_episode=total_episode,
+                )
+                if valid:
+                    episodes.update(episode_files)
+                complete = complete and valid
+                location = " ".join(filter(None, (self._cloud_drive_name(), cloud_path)))
+                locations.append(location if valid else f"{location}（读取失败）")
+        return complete, episodes, "、".join(locations)
 
-    def _find_cloud_movie_file(
+    def _find_cloud_movie_file(self, subscribe, mediainfo: MediaInfo):
+        return self._inspect_cloud_movie_file(subscribe, mediainfo)[1]
+
+    def _scan_subscription_movies(self, subscribe, mediainfo: MediaInfo):
+        """确认电影在哪个网盘，读取失败不能作为文件不存在的依据。"""
+        complete = True
+        for key in self._subscription_drive_keys():
+            with self._drive_scope(key):
+                checked, movie = self._inspect_cloud_movie_file(subscribe, mediainfo)
+            complete = complete and checked
+            if movie:
+                return complete, key, movie
+        return complete, "", None
+
+    def _inspect_cloud_movie_file(
             self,
             subscribe,
             mediainfo: MediaInfo,
-    ) -> Optional[Tuple[str, str, CloudFile]]:
+    ) -> Tuple[bool, Optional[Tuple[str, str, CloudFile]]]:
         """检查平台规则生成的网盘电影目录，不递归扫描其他路径。"""
         cloud_media_root = getattr(self, "_CLOUD_MEDIA_ROOT", "/")
         try:
@@ -732,13 +751,13 @@ class SyncNamingService(OwnerDelegator):
             logger.debug(
                 f"{self._cloud_drive_name()}电影目标路径计算失败：{mediainfo.title_year}，{error}"
             )
-            return None
+            return False, None
         cloud_directories = getattr(self, "_cloud_directories", None)
         if not cloud_directories:
-            return None
+            return False, None
         checked, files = self._resolve_and_list(cloud_directories, cloud_dir)
         if not checked:
-            return None
+            return False, None
         expected_stem = Path(expected_name).stem
         videos = [
             item for item in files
@@ -759,8 +778,8 @@ class SyncNamingService(OwnerDelegator):
                 self._delete_upgrade_backups(
                     backups, f"{cloud_dir}（{len(backups)} 个残留备份）"
                 )
-            return cloud_dir, expected[0].name, expected[0]
-        return None
+            return True, (cloud_dir, expected[0].name, expected[0])
+        return True, None
 
     @staticmethod
     def _summarize_share_episodes(

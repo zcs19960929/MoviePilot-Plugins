@@ -9,6 +9,7 @@ from .cloud import (
     CloudDriveProvider,
     CloudDriveRegistry,
 )
+from .policy import follow_source
 from .transfer import CrossTransferTaskManager
 from ..drive.scanner import DriverRegistry
 from ..search.types import normalize_resource_type
@@ -151,10 +152,22 @@ class CloudDriveManager:
             return
 
         cross_enabled = getattr(self._plugin, "_cross_transfer_enabled", False)
+        follow_mode = follow_source()
 
         def resource_supported(value: str) -> bool:
             if self.active_drive.supports_resource_type(value):
                 return True
+            if follow_mode:
+                # 跟随分享网盘：只要该资源类型自身能作为落盘目标即可保留
+                try:
+                    target = self.registry.get(normalize_resource_type(value))
+                except KeyError:
+                    return False
+                return bool(
+                    target.supports(CloudDriveCapability.SHARE_TRANSFER)
+                    and target.supports(CloudDriveCapability.FILE_QUERY)
+                    and target.supports(CloudDriveCapability.FILE_MUTATION)
+                )
             if not cross_enabled:
                 return False
             try:
@@ -171,10 +184,15 @@ class CloudDriveManager:
         supported = [val for val in resource_types if resource_supported(val)]
         unsupported = [val for val in resource_types if not resource_supported(val)]
         self._plugin._resource_type_order = supported
+        self._plugin._allowed_resource_types = supported
 
         if unsupported:
             logger.info(
                 f"当前转存网盘为 {self.active_drive.name}，已忽略不支持的资源类型：{', '.join(unsupported)}"
+            )
+        elif supported and follow_mode:
+            logger.info(
+                f"跟随分享网盘模式，可用资源类型：{', '.join(supported)}"
             )
 
     def close(self) -> None:

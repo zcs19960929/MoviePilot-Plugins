@@ -38,19 +38,20 @@ class StrmGenerator:
 
     @classmethod
     def with_port(cls, base_url: Any, port: Any = 0) -> str:
-        """把监听端口并入基础地址；基础地址已显式带端口时保持不变。"""
+        """把监听端口补入 HTTP 地址，HTTPS 由现有反向代理端口提供。"""
         base = str(base_url or "").strip().rstrip("/") or cls.DEFAULT_BASE_URL
         try:
             port_number = int(port or 0)
         except (TypeError, ValueError):
             port_number = 0
-        if port_number <= 0 or urlparse(base).port:
+        parsed = urlparse(base)
+        if port_number <= 0 or parsed.port is not None or parsed.scheme == "https":
             return base
-        return f"{base}:{port_number}"
+        return parsed._replace(netloc=f"{parsed.netloc}:{port_number}").geturl()
 
     @classmethod
     def resolve_base_url(cls, base_url: Any, template: Any, port: Any = 0) -> str:
-        """按模板决定基址端口：代理短链模板必须带上监听端口，直链模板保持原样。"""
+        """HTTP 短链可补监听端口，HTTPS 和直链模板使用已配置的基础地址。"""
         if any(
                 f"{{{name}}}" in str(template or "")
                 for name in cls.PROXY_IDENTIFIER_VARIABLES

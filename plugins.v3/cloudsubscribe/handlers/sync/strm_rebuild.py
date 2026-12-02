@@ -4,8 +4,9 @@
 与转存流程的区别：本服务不移动、不改名任何网盘文件，只读取目录并生成/重写
 本地 STRM。用于「模板或域名变更后批量修正」「历史缺失补齐」等维护场景。
 """
-from pathlib import Path
+import re
 import time
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Tuple
 
 from app.log import logger
@@ -22,6 +23,7 @@ class StrmRebuildService(OwnerDelegator):
     _OVERWRITE_MODES = ("missing", "stale", "all")
     _MAX_DEPTH = 6
     _PROGRESS_STEP = 100
+    _TITLE_YEAR = re.compile(r"(?P<title>.+?)\s*[(（](?P<year>\d{4})[)）]$")
 
     # ------------------------------------------------------------------ 校验
 
@@ -38,6 +40,8 @@ class StrmRebuildService(OwnerDelegator):
             return "缺少 cloud_path 参数"
         if not raw.startswith("/"):
             return f"网盘目录必须以 / 开头：{raw}"
+        if ".." in PurePosixPath(raw).parts or raw.startswith("//"):
+            return "网盘目录包含无效路径"
         root = str(getattr(self, "_CLOUD_MEDIA_ROOT", "/") or "/").rstrip("/") or "/"
         normalized = raw.rstrip("/") or "/"
         if root != "/" and normalized != root and not normalized.startswith(f"{root}/"):
@@ -140,6 +144,83 @@ class StrmRebuildService(OwnerDelegator):
             self,
             cloud_path: str,
             *,
+            drive_key: str = "",
+            recursive: bool = True,
+            dry_run: bool = True,
+            overwrite: str = "stale",
+            limit: int = 5000,
+    ) -> dict:
+        """保持旧请求作用域，显式指定时核对驱动并使用对应盘的模板。"""
+        key = str(drive_key or "").strip().lower()
+        options = dict(recursive=recursive, dry_run=dry_run, overwrite=overwrite, limit=limit)
+        if not key:
+            return self._rebuild(cloud_path, **options)
+        if not self._load_drive(key) or not self._strm_enabled_for(key):
+            return {"success": False, "message": f"网盘 {key} 未配置或未启用 STRM"}
+        if key == "quark" and str(cloud_path or "").strip().rstrip("/") == "":
+            return {"success": False, "message": "请选择已确认的夸克媒体目录"}
+        with self._drive_scope(key):
+            return self._rebuild(
+                cloud_path, drive_key=key, **options,
+            )
+
+    def _repair_metadata(self, candidates, stats: dict) -> None:
+        """按节目和季识别已整理文件，只补已有 STRM 对应的缺失元数据。"""
+        from app.core.metainfo import MetaInfo
+        from app.schemas.types import MediaType
+
+        from ...core.api.media_images import MediaChainHolder
+        from ...core.media import recognize_media
+
+        groups = {}
+        for cloud_dir, file_item, path in candidates:
+            tags = MediaFileParser.extract_season_episode(file_item.name)
+            show_dir = path.parent.parent if tags else path.parent
+            match = self._TITLE_YEAR.fullmatch(show_dir.name)
+            if not match:
+                stats["metadata_unmatched"] += 1
+                continue
+            season, episode = tags if tags else (None, None)
+            key = (show_dir, season)
+            groups.setdefault(key, []).append((cloud_dir, file_item, path, episode))
+
+        matched = {}
+        for (show_dir, season), items in groups.items():
+            try:
+                if show_dir not in matched:
+                    match = self._TITLE_YEAR.fullmatch(show_dir.name)
+                    mtype = MediaType.MOVIE if season is None else MediaType.TV
+                    meta = MetaInfo(match["title"].strip())
+                    meta.year = int(match["year"])
+                    meta.type = mtype
+                    media = recognize_media(MediaChainHolder.get(), meta=meta, mtype=mtype)
+                    matched[show_dir] = media
+                media = matched[show_dir]
+                if not media or not getattr(media, "tmdb_id", None):
+                    stats["metadata_unmatched"] += len(items)
+                    continue
+                stats["metadata_created"] += self._scrape_metadata_batch(
+                    [{
+                        "cloud_dir": cloud_dir,
+                        "file_name": item.name,
+                        "notification_episodes": [episode] if episode is not None else [],
+                    } for cloud_dir, item, _, episode in items],
+                    media, season=season, drive_key="quark",
+                )
+                for _, _, path, _ in items:
+                    if path.with_suffix(".nfo").is_file():
+                        self._media_server_notifier.notify(path=path, mediainfo=media)
+                    else:
+                        stats["metadata_failed"] += 1
+            except Exception as error:
+                stats["metadata_failed"] += len(items)
+                logger.warning(f"补齐夸克元数据失败：{show_dir.name}，{error}")
+
+    def _rebuild(
+            self,
+            cloud_path: str,
+            *,
+            drive_key: str = "",
             recursive: bool = True,
             dry_run: bool = True,
             overwrite: str = "stale",
@@ -185,6 +266,17 @@ class StrmRebuildService(OwnerDelegator):
             "samples": [],
             "message": "",
         }
+        repair_metadata = (
+            drive_key == "quark"
+            and getattr(self, "_nfo_scrape_enabled", False)
+            and getattr(self, "_metadata_scraper", None) is not None
+        )
+        metadata_candidates = []
+        if drive_key:
+            stats["drive_key"] = drive_key
+        if repair_metadata:
+            stats.update(metadata_missing=0, metadata_created=0,
+                         metadata_unmatched=0, metadata_failed=0)
         try:
             videos, failed_dirs = self._walk_cloud_videos(
                 normalized_path, limit, self._MAX_DEPTH if recursive else 0
@@ -207,8 +299,11 @@ class StrmRebuildService(OwnerDelegator):
                     continue
                 state = self._classify(strm_path, expected_content)
                 stats[state] = int(stats.get(state, 0)) + 1
+                if repair_metadata and state != "unreadable" and not strm_path.with_suffix(".nfo").is_file():
+                    stats["metadata_missing"] += 1
+                    metadata_candidates.append((cloud_dir, file_item, strm_path))
                 should_write = (
-                    mode == "all"
+                    (mode == "all" and state != "unreadable")
                     or (mode == "missing" and state in ("missing", "empty"))
                     or (mode == "stale" and state in ("missing", "empty", "stale"))
                 )
@@ -237,6 +332,10 @@ class StrmRebuildService(OwnerDelegator):
                         f"重建 STRM 进度：{index}/{len(videos)}，"
                         f"已写入 {stats['written']}"
                     )
+            if metadata_candidates and not dry_run:
+                self._repair_metadata(
+                    [entry for entry in metadata_candidates if entry[2].is_file()], stats
+                )
             pending = stats["missing"] + stats["empty"] + stats["stale"]
             stats["pending"] = pending
             unreadable = int(stats.get("unreadable", 0) or 0)

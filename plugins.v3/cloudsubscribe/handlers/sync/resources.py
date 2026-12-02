@@ -15,9 +15,9 @@ from ...core import (
     CloudFile,
     OwnerDelegator,
 )
+from ...core.policy import follow_source
 from ...drive.common import format_size
 from ...search.types import (
-    CANDIDATE_RESOURCE_TYPES,
     normalize_resource_type,
     resource_type_from_url,
     resource_type_name,
@@ -51,9 +51,15 @@ class ResourceTransferService(OwnerDelegator):
             return ""
         return str(urlsplit(str(value).strip()).netloc or "").strip().lower()
 
-    def _is_direct_cloud_resource_url(self, value: str) -> bool:
+    def _is_direct_cloud_resource_url(
+            self, value: str, target_drive_key: str = ""
+    ) -> bool:
         source_key = self._cloud_resource_provider_key(value)
-        target_key = str(getattr(self._cloud_drive, "key", "") or "").strip().lower()
+        target_key = str(
+            target_drive_key
+            or getattr(self._cloud_drive, "key", "")
+            or ""
+        ).strip().lower()
         return not source_key or not target_key or source_key == target_key
 
     @classmethod
@@ -64,15 +70,20 @@ class ResourceTransferService(OwnerDelegator):
         return str(PurePosixPath("/" + path.replace("\\", "/").lstrip("/")))
 
     def _resource_staging_dir(
-            self, share_url: str, file_item: Optional[Dict[str, Any]] = None
+            self,
+            share_url: str,
+            file_item: Optional[Dict[str, Any]] = None,
+            target_drive_key: str = "",
     ) -> str:
         if (
                 self._is_cloud_resource_url(share_url)
-                and self._is_direct_cloud_resource_url(share_url)
+                and self._is_direct_cloud_resource_url(share_url, target_drive_key)
         ):
             source_path = str((file_item or {}).get("cloud_path") or "").strip()
             return source_path or self._cloud_resource_path(share_url)
-        transfer_path = str(getattr(self, "_cloud_transfer_path", "/") or "/").rstrip("/") or "/"
+        transfer_path = str(
+            self._transfer_path_for(target_drive_key) or "/"
+        ).rstrip("/") or "/"
         organize_enabled = getattr(self, "_organize_after_transfer", True)
         if not organize_enabled and file_item:
             parent_path = str(file_item.get("parent_path") or "").strip("/").strip()
@@ -896,21 +907,27 @@ class ResourceTransferService(OwnerDelegator):
     def _supported_resource_type(
             resource: Dict[str, Any], share_url: str
     ) -> str:
-        """识别候选资源类型：先取显式声明，再按域名匹配（规则见 search.types）。"""
-        resource_type = normalize_resource_type(
-            resource.get("resource_type") or resource.get("pan_type") or ""
-        )
-        if resource_type:
-            return resource_type
-        normalized_url = str(share_url).strip().lower()
-        if normalized_url.startswith("cloud://"):
+        """真实链接域名优先，未解锁候选仍可用搜索源声明的类型。"""
+        normalized_url = str(share_url or "").strip()
+        if normalized_url.lower().startswith("cloud://"):
             return "cloud"
-        if normalized_url.startswith("ed2k://"):
-            return "ed2k"
-        if normalized_url.startswith("magnet:?"):
-            return "magnet"
-        # 历史行为：无法识别来源的候选按 115 分享处理。
-        return resource_type_from_url(normalized_url) or "115"
+        detected = resource_type_from_url(normalized_url)
+        if detected:
+            return detected
+        return normalize_resource_type(
+            resource.get("resource_type") or resource.get("pan_type") or ""
+        ) or "115"
+
+    @staticmethod
+    def _can_self_host(provider: Optional[CloudDriveProvider]) -> bool:
+        """分享源自身能否作为落盘目标（转存、查重、改名都具备）。"""
+        if not provider:
+            return False
+        return bool(
+            provider.supports(CloudDriveCapability.SHARE_TRANSFER)
+            and provider.supports(CloudDriveCapability.FILE_QUERY)
+            and provider.supports(CloudDriveCapability.FILE_MUTATION)
+        )
 
     def _is_cross_drive_resource(
             self, resource: Dict[str, Any], share_url: str = ""
@@ -919,6 +936,15 @@ class ResourceTransferService(OwnerDelegator):
         if not self._cloud_drive:
             return False
         actual_url = str(share_url or resource.get("url") or "").strip()
+        if follow_source() and actual_url and not self._is_offline_url(actual_url):
+            source = self._resource_provider_for_url(actual_url)
+            # 只有用户明确要求跨盘（is_cross / target_cloud）才例外；
+            # source=manual 或 _manual 只代表资源来源方式，仍应跟随分享所属网盘。
+            explicit_cross = bool(
+                resource.get("is_cross") or resource.get("target_cloud")
+            )
+            if not explicit_cross and self._can_self_host(source):
+                return False
         if self._supported_resource_type(resource, share_url) == "cloud":
             return not self._is_direct_cloud_resource_url(actual_url)
         if actual_url and not self._is_offline_url(actual_url):
@@ -932,22 +958,12 @@ class ResourceTransferService(OwnerDelegator):
 
     def _normalize_candidate_resource_type(self, resource: Dict[str, Any]) -> str:
         """获取并规范化候选资源的类型键（与 resource_type_order 配置保持一致）。"""
+        url = str(resource.get("url") or "").strip()
+        if url:
+            return self._supported_resource_type(resource, url)
         rtype = normalize_resource_type(
             resource.get("resource_type") or resource.get("pan_type") or ""
         )
-        if rtype in CANDIDATE_RESOURCE_TYPES:
-            return rtype
-        url = str(resource.get("url") or "").strip()
-        if url:
-            if self._is_ed2k_url(url):
-                return "ed2k"
-            if self._is_magnet_url(url):
-                return "magnet"
-            if self._is_offline_url(url):
-                return "ed2k"
-            detected = self._supported_resource_type(resource, url)
-            if detected:
-                return detected.lower()
         return rtype or "unknown"
 
     def _build_transfer_resource_batches(
@@ -964,7 +980,10 @@ class ResourceTransferService(OwnerDelegator):
             getattr(self._search_handler, "_resource_type_order_config", None) or []
         )
         if not configured_types and self._cloud_drive:
-            configured_types = [self._cloud_drive.key.lower(), "ed2k", "magnet"]
+            configured_types = (
+                ["115", "quark", "ed2k", "magnet"] if follow_source()
+                else [self._cloud_drive.key.lower(), "ed2k", "magnet"]
+            )
 
         # 将所有并发搜索结果汇总并按直存类型和跨盘归类
         direct_by_type: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
@@ -1025,7 +1044,7 @@ class ResourceTransferService(OwnerDelegator):
         try:
             return self._cloud_drive_registry.get(normalize_resource_type(key))
         except KeyError:
-            return self._cloud_drive if key == "115" else None
+            return self._cloud_drive if key == getattr(self._cloud_drive, "key", None) else None
 
     @staticmethod
     def _normalize_cross_transfer_media_type(value: Any) -> str:
@@ -1083,9 +1102,14 @@ class ResourceTransferService(OwnerDelegator):
             or resource.get("_manual")
         )
         if not self._cloud_drive.supports_resource_type(resource_type):
+            source = self._resource_provider_for_url(share_url)
+            explicit_target = str(resource.get("target_cloud") or resource.get("target_provider") or "").strip().lower()
+            if (follow_source() and self._can_self_host(source)
+                    and not resource.get("is_cross")
+                    and (not explicit_target or explicit_target == source.key)):
+                return True
             if not self._cross_transfer_enabled and not is_manual_override:
                 return False
-            source = self._resource_provider_for_url(share_url)
             if not source or not source.supports(
                     CloudDriveCapability.SHARE_TRANSFER
             ):

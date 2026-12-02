@@ -12,6 +12,7 @@ from ..magnet import clear_cache, normalize_magnets
 from ..matching import normalize_season
 from ..types import PANSOU_RESOURCE_TYPES, normalize_resource_type, resource_type_name
 from ...core import SearchQuery
+from ...core.policy import follow_source
 
 
 class PanSouSearchService:
@@ -307,9 +308,15 @@ class PanSouSearchService:
         if not query.resource_list_mode and query.subscribe is not None:
             target_drive = str(getattr(self._owner, "_cloud_drive_key", "") or "").strip().lower()
             if target_drive:
-                supported = set(getattr(self._owner, "_cloud_drive_resource_types", ()) or ())
-                if not supported:
-                    supported = {target_drive} | ({"magnet", "ed2k"} if target_drive == "115" else set())
+                allowed_targets = getattr(self._owner, "_allowed_resource_types", None)
+                if follow_source() and allowed_targets:
+                    supported = {
+                        normalize_resource_type(value) for value in allowed_targets
+                    }
+                else:
+                    supported = set(getattr(self._owner, "_cloud_drive_resource_types", ()) or ())
+                    if not supported:
+                        supported = {target_drive} | ({"magnet", "ed2k"} if target_drive == "115" else set())
                 allowed_types = [
                     value for value in allowed_types
                     if normalize_resource_type(value) in supported
