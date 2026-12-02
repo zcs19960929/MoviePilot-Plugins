@@ -19,6 +19,7 @@ export function createCommonSearchGroups(resourceTypeItems, sourceItems = []) {
           label: "资源类型优先级",
           type: "priority-order",
           items: resourceTypeItems,
+          hint: "已接入的分享网盘均可排序。磁力和电驴选项取决于主网盘，实际落盘由转存设置决定。",
           cols: 12,
         },
         {

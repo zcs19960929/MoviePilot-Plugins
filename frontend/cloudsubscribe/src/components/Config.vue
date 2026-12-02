@@ -938,7 +938,7 @@ const sourceTest = reactive({
   season: 1,
 })
 
-function applyOptions(data) {
+function applyOptions(data, scope) {
   applyDisplayCatalog(data)
   Object.entries(data.defaults || {}).forEach(([key, value]) => {
     if (!(key in config)) config[key] = value
@@ -983,7 +983,7 @@ function applyOptions(data) {
   if ("notification_types" in data) {
     options.notificationTypes = Array.isArray(data.notification_types) ? data.notification_types : []
   }
-  if ("cloud_drives" in data) {
+  if (scope === "base" && "cloud_drives" in data) {
     options.cloudDrives = Array.isArray(data.cloud_drives) ? data.cloud_drives : []
   }
   if ("resource_types" in data) {
@@ -1320,6 +1320,7 @@ async function handleQrSuccess(payload) {
   try {
     if (provider) {
       await refreshAccount(`drive:${provider}`, { silent: true })
+      await loadOptions("base", { force: true, refresh: true })
     }
   } catch (error) {
     notify(`账号信息刷新失败：${error.message || error}`, "warning")
@@ -1357,7 +1358,7 @@ async function loadOptions(scope = "base", { force = false, refresh = false } = 
     if (response.success === false) {
       throw new Error(response.message || "加载配置选项失败")
     }
-    applyOptions(response.data?.data || response.data || response)
+    applyOptions(response.data?.data || response.data || response, normalizedScope)
     loadedOptionScopes.add(normalizedScope)
     if (normalizedScope === "base") options.rsshubLoading = false
   })()
@@ -1803,22 +1804,15 @@ watch(
 )
 
 watch(
-  [
-    () => config.cloud_drive,
-    () => config.cross_transfer_enabled,
-    () => options.cloudDrives,
-    () => options.resourceTypes,
-  ],
-  ([provider, crossTransfer, drives], [previousProvider, previousCrossTransfer, previousDrives]) => {
-    if (provider === previousProvider && crossTransfer === previousCrossTransfer && drives === previousDrives) return
-    const supported = new Set(createResourceTypeItems(options, config).map((item) => item.value))
-    const order = (config.resource_type_order || []).filter((value) => supported.has(value))
-    // 切换目标网盘后需并入优先级（缺失置顶），否则仍按旧网盘优先级取候选
+  () => config.cloud_drive,
+  (provider) => {
+    if (config.transfer_target_mode !== "fixed") return
     const targetDrive = String(provider || "").toLowerCase()
-    if (provider !== previousProvider && targetDrive && supported.has(targetDrive) && !order.includes(targetDrive)) {
-      order.unshift(targetDrive)
+    const order = config.resource_type_order ?? []
+    if (!targetDrive || !Array.isArray(order) || order.includes(targetDrive)) return
+    if (createResourceTypeItems(options, config).some((item) => item.value === targetDrive)) {
+      config.resource_type_order = [targetDrive, ...order]
     }
-    config.resource_type_order = order
   },
 )
 </script>

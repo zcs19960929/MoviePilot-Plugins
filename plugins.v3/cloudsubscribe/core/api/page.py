@@ -449,8 +449,7 @@ class PageApi(OwnerDelegator):
                 and self._cloud_drive.supports(CloudDriveCapability.LOCAL_UPLOAD)
                 and self._cloud_drive.supports(CloudDriveCapability.FILE_QUERY)
             )
-            # 「跟随分享网盘」模式下，任一已启用网盘的分享类型都应可作为资源类型候选；
-            # 否则前端只拿得到主盘默认的 115/ed2k/magnet，夸克永远无法被选中。
+            # 保留订阅选项的合并类型元数据，供现有订阅和手动转存调用方使用。
             merged_resource_types = set()
             if drive_policy.follow_source():
                 for candidate in providers:
@@ -552,6 +551,7 @@ class PageApi(OwnerDelegator):
                     cloud_drives.append({
                         "title": def_cls.name,
                         "value": def_cls.id,
+                        "configured": p is not None,
                         "capabilities": caps,
                         "resource_types": rtypes,
                         "policy": policy,
