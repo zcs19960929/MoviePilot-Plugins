@@ -128,6 +128,8 @@
       </div>
     </section>
 
+    <StrmMaintenanceCard :api="pluginApi" />
+
     <OfflineTasksDialog v-if="offlineSupported" v-show="offlineVisible" v-model="offlineVisible" :api="api" />
     <ManualResourceDialog
       v-show="manualVisible"
@@ -305,6 +307,7 @@ import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } fr
 import { useDisplay } from "vuetify"
 import RuntimeCard from "./dashboard/RuntimeCard.vue"
 import HistoryTable from "./dashboard/HistoryTable.vue"
+import StrmMaintenanceCard from "./dashboard/StrmMaintenanceCard.vue"
 import StatsGrid from "./dashboard/StatsGrid.vue"
 import { useHistoryPageData } from "../composables/usePageData.js"
 import { useRuntimeData } from "../composables/useRuntimeData.js"

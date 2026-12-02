@@ -152,11 +152,21 @@ const localDrives = ref([])
 
 const driveItems = computed(() => {
   const source = props.cloudDrives?.length ? props.cloudDrives : localDrives.value
-  const items = (source || []).filter((item) => item?.value)
-  if (items.length) {
-    return items.map((item) => ({ title: item.title || item.value, value: item.value }))
+  const merged = []
+  for (const item of source || []) {
+    if (item?.value && !merged.some((m) => m.value === item.value)) {
+      merged.push({ title: item.title || item.value, value: item.value })
+    }
   }
-  return [{ title: "夸克网盘", value: "quark" }]
+  // STRM 重建接口按 drive_key 直连对应网盘，不限于「已启用」列表；
+  // 确保 115 与夸克始终可被选中，避免修复旧路由链接时无盘可选。
+  for (const fallback of [
+    { title: "夸克网盘", value: "quark" },
+    { title: "115网盘", value: "115" },
+  ]) {
+    if (!merged.some((m) => m.value === fallback.value)) merged.push(fallback)
+  }
+  return merged
 })
 
 onMounted(async () => {

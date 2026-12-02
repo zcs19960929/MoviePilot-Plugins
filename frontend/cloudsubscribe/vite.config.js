@@ -25,11 +25,13 @@ export default defineConfig({
                 "./AppPageResource": "./src/components/AppPageResource.vue",
             },
             shared: {
-                vue: {requiredVersion: false, generate: false},
-                vuetify: {requiredVersion: false, generate: false, singleton: true},
+                // generate 必须开启：关闭时 vuetify 会被解析成构建机的
+                // /node_modules/.vite/deps 预构建路径，部署后 404。
+                // importShared 优先消费宿主提供的 vue/vuetify，保持单实例。
+                vue: {requiredVersion: false},
+                vuetify: {requiredVersion: false, singleton: true},
                 "vuetify/styles": {
                     requiredVersion: false,
-                    generate: false,
                     singleton: true,
                 },
             },
