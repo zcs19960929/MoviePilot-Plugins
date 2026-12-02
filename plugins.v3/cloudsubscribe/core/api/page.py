@@ -15,6 +15,7 @@ from app.log import logger
 from app.schemas.types import MediaType, NotificationType
 
 from .. import CloudDriveCapability, OwnerDelegator
+from .. import policy as drive_policy
 from ..config import UIConfig
 from ..media import call_with_supported_kwargs, recognize_media
 from ...drive.scanner import DriverRegistry
@@ -448,6 +449,16 @@ class PageApi(OwnerDelegator):
                 and self._cloud_drive.supports(CloudDriveCapability.LOCAL_UPLOAD)
                 and self._cloud_drive.supports(CloudDriveCapability.FILE_QUERY)
             )
+            # 「跟随分享网盘」模式下，任一已启用网盘的分享类型都应可作为资源类型候选；
+            # 否则前端只拿得到主盘默认的 115/ed2k/magnet，夸克永远无法被选中。
+            merged_resource_types = set()
+            if drive_policy.follow_source():
+                for candidate in providers:
+                    merged_resource_types.update(
+                        str(value)
+                        for value in (getattr(candidate, "resource_types", frozenset()) or ())
+                        if str(value).strip()
+                    )
             cloud_drives = []
             for provider in providers:
                 if not provider.supports(CloudDriveCapability.DIRECTORY_READ):
@@ -462,10 +473,23 @@ class PageApi(OwnerDelegator):
                 )
                 if not direct and not cross:
                     continue
+                resource_types = {
+                    str(value)
+                    for value in (getattr(provider, "resource_types", frozenset()) or ())
+                    if str(value).strip()
+                }
+                if direct and merged_resource_types:
+                    resource_types |= merged_resource_types
+                capabilities = {
+                    capability.value if hasattr(capability, "value") else str(capability)
+                    for capability in (getattr(provider, "services", None) or {}).keys()
+                }
                 cloud_drives.append({
                     "title": provider.name,
                     "value": provider.key,
                     "mode": "direct" if direct else "cross",
+                    "resource_types": sorted(resource_types),
+                    "capabilities": sorted(capabilities),
                 })
             result = {
                 "success": True,

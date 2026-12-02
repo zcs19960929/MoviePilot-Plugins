@@ -28,5 +28,9 @@ export function createConfigApi(client) {
     hdhiveOAuthExchange(payload) {
       return client.post("hdhive/oauth/exchange", payload)
     },
+    /** 立即执行一次榜单自动订阅，无需等待定时任务。 */
+    runAutoSubscribe(payload) {
+      return client.post("auto_subscribe/run", payload)
+    },
   }
 }

@@ -3,7 +3,7 @@
     "name": "网盘订阅助手",
     "description": "整合网盘能力与多渠道资源搜索，自动查找并补充订阅缺失的影视内容。（自用 fork）",
     "labels": "订阅,网盘,转存,搜索,通知,刮削,签到",
-    "version": "3.3.7",
+    "version": "3.3.8",
     "icon": "https://raw.githubusercontent.com/zcs19960929/MoviePilot-Plugins/main/icons/cloud.png",
     "author": "zcs19960929",
     "level": 1,
@@ -11,6 +11,7 @@
     "v3": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v3.3.8": "修复配置页「资源类型优先级」选不到夸克：`/ui_options` 的 cloud_drives 未下发 resource_types/capabilities，前端只能回退默认的 115/ed2k/magnet；现在下发真实声明，并在「跟随分享网盘」模式下把各已启用网盘的分享类型并入主盘候选",
       "v3.3.7": "修复 HTTPS 反向代理生成的 STRM 被追加内部监听端口，保留对外播放地址。",
       "v3.3.6": "合并双盘订阅缺集，按真实分享链接分流和分盘后处理；修复 Trakt V3 订阅身份，支持按夸克目录重建 STRM 和补 NFO。",
       "v3.3.5": "修复转存成功后「网盘文件定位失败」：转存阶段保留分享内原始文件名，而后处理只按中文目标名查找，导致夸克目录里明明有文件却报找不到；现在 pending 记录写入 source_file_name，后处理三处定位都同时按原名匹配",

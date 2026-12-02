@@ -10,5 +10,9 @@ export function createMediaApi(client) {
     content(params) {
       return client.get(`media/content${buildQuery(params)}`)
     },
+    /** 为缺图节目补齐 TMDB 图片，支持 offset/limit 分批。 */
+    refreshImages(payload) {
+      return client.post("media/refresh_images", payload)
+    },
   }
 }

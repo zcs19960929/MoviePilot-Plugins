@@ -66,6 +66,8 @@
         <v-btn icon="mdi-refresh" variant="text" size="small" :loading="loading" title="刷新" @click="loadOverview" />
       </v-card-actions>
     </v-card>
+
+    <StrmMaintenanceCard :api="pluginApi" :card-flat="cardFlat" />
   </div>
 </template>
 
@@ -73,6 +75,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue"
 import { connectRuntimeStream } from "../utils/runtimeStream.js"
 import CheckinDashboard from "./dashboard/CheckinDashboard.vue"
+import StrmMaintenanceCard from "./dashboard/StrmMaintenanceCard.vue"
 import { createPluginApi } from "../api"
 
 const props = defineProps({

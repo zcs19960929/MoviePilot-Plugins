@@ -29,5 +29,13 @@ export function createHistoryApi(client) {
     reconcileStatus() {
       return client.post("history/reconcile_status", {})
     },
+    /** 对已有 STRM 的订阅批量评分并写入 episode_priority。 */
+    batchRescore(payload) {
+      return client.post("batch_re_score", payload)
+    },
+    /** 清空评分缓存后按磁盘 STRM 重新评分。 */
+    forceRescore(payload) {
+      return client.post("force_re_score", payload)
+    },
   }
 }

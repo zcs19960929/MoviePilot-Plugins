@@ -16,6 +16,7 @@ import { createPlatformApi } from "./platform"
 import { createResourceApi } from "./resource"
 import { createRuntimeApi } from "./runtime"
 import { createSearchApi } from "./search"
+import { createStrmApi } from "./strm"
 import { createSyncApi } from "./sync"
 
 export function createPluginApi(api, pluginId) {
@@ -30,6 +31,7 @@ export function createPluginApi(api, pluginId) {
     checkin: createCheckinApi(client),
     drive: createDriveApi(client),
     media: createMediaApi(client),
+    strm: createStrmApi(client),
     sync: createSyncApi(client),
     runtime: createRuntimeApi(client),
     platform: createPlatformApi(api),
