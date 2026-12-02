@@ -166,7 +166,7 @@ class ConfigApi(OwnerDelegator):
             if self.update_config(payload) is False:
                 return {"success": False, "message": "配置保存失败，请重试"}
             # 分流策略改为运行时读配置，保存后立即生效。
-            from .policy import set_policy_config
+            from ..policy import set_policy_config
             set_policy_config(payload)
             clear_ui_options_cache()
             clear_account_cache()
