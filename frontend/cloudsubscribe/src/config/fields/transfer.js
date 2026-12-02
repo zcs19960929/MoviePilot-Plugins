@@ -8,6 +8,52 @@ export function createTransferSection(options) {
     icon: "mdi-cloud-download-outline",
     groups: [
       {
+        title: "本机分流策略",
+        icon: "mdi-call-split",
+        fields: [
+          {
+            key: "transfer_target_mode",
+            label: "落盘模式",
+            default: "source",
+            type: "select",
+            items: [
+              { title: "跟随分享网盘（推荐）", value: "source" },
+              { title: "固定主网盘", value: "fixed" },
+            ],
+            hint: "跟随模式：115 分享落 115、夸克分享落夸克；固定模式：全部转存到主网盘",
+            cols: 12,
+          },
+          {
+            key: "strm_drives",
+            label: "生成 STRM 的网盘",
+            default: ["quark"],
+            type: "select",
+            items: [
+              { title: "115网盘", value: "115" },
+              { title: "夸克网盘", value: "quark" },
+            ],
+            multiple: true,
+            hint: "跟随模式下仅所选网盘生成 .strm；115 已由 Drivemby 挂载时可留空",
+            cols: 6,
+            show: (config) => config.transfer_target_mode !== "fixed",
+          },
+          {
+            key: "scrape_drives",
+            label: "生成 NFO/图片 的网盘",
+            default: ["quark"],
+            type: "select",
+            items: [
+              { title: "115网盘", value: "115" },
+              { title: "夸克网盘", value: "quark" },
+            ],
+            multiple: true,
+            hint: "跟随模式下仅所选网盘生成元数据",
+            cols: 6,
+            show: (config) => config.transfer_target_mode !== "fixed",
+          },
+        ],
+      },
+      {
         title: "订阅范围",
         icon: "mdi-filter-outline",
         fields: [

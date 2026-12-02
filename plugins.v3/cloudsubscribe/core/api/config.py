@@ -137,6 +137,16 @@ class ConfigApi(OwnerDelegator):
             logger.error(f"应用待更新配置失败，将在下次同步前重试：{error}")
             return False
 
+    async def api_vue_load_config(self) -> dict:
+        """Vue 配置页初始加载：返回插件当前完整配置。"""
+        try:
+            cfg = self.get_config()
+        except Exception as error:
+            return {"success": False, "message": f"读取插件配置失败：{error}"}
+        if not isinstance(cfg, dict):
+            return {"success": False, "message": "插件配置格式异常"}
+        return {"success": True, "data": cfg}
+
     async def api_vue_save_config(self, request: Request) -> dict:
         """在 Vue 配置页内保存配置，避免触发宿主关闭弹窗。"""
         try:
@@ -155,6 +165,9 @@ class ConfigApi(OwnerDelegator):
             # 宿主 update_config 仅在真正失败时返回 False，None 表示配置未变化。
             if self.update_config(payload) is False:
                 return {"success": False, "message": "配置保存失败，请重试"}
+            # 分流策略改为运行时读配置，保存后立即生效。
+            from .policy import set_policy_config
+            set_policy_config(payload)
             clear_ui_options_cache()
             clear_account_cache()
             if not sync_lock.acquire(blocking=False):

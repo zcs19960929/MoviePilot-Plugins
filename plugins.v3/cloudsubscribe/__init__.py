@@ -114,7 +114,7 @@ class CloudSubscribe(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/zcs19960929/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "3.3.11"
+    plugin_version = "3.3.12"
     # 插件作者
     plugin_author = "zcs19960929"
     # 作者主页
@@ -477,6 +477,9 @@ class CloudSubscribe(_PluginBase):
     ) -> None:
         """应用配置并重建相关服务；普通保存不重置同步任务状态。"""
         config = dict(config or {})
+        # 将分流策略注入 core.policy，供落盘模式与按盘派生开关运行时读取。
+        from .core.policy import set_policy_config
+        set_policy_config(config)
         original_config = dict(config)
         # 丢弃已移除搜索渠道的历史配置，避免旧字段继续进入运行态或保存结果。
         removed_config_prefixes = ("but" + "ailing_",)

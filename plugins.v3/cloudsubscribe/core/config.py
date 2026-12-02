@@ -31,6 +31,10 @@ class UIConfig:
             "show_sidebar_nav": True,
             "agent_enabled": True,
             "direct_transfer_enabled": True,
+            # 本机分流策略：与 core/policy.py 的默认值保持一致
+            "transfer_target_mode": "source",
+            "strm_drives": ["quark"],
+            "scrape_drives": ["quark"],
             "notify": True,
             "notification_type": "Plugin",
             "webhook_enabled": False,
