@@ -31,6 +31,7 @@ REFRESH_TOKEN_URL = "https://auth.trakt.tv/oauth/token"
 API_BASE = "https://api.trakt.tv"
 
 _REQUEST_TIMEOUT = 30
+_WATCHLIST_PAGE_SIZE = 250  # Trakt 分页接口允许的最大页大小
 _TOKEN_SAFETY_SECONDS = 300
 _DEFAULT_EXPIRES_IN = 604800  # 新版 access_token 有效期 7 天
 _STATE_FILENAME = "trakt.json"
@@ -114,6 +115,8 @@ class TraktClient:
             url: str,
             payload: Optional[Dict[str, Any]] = None,
             headers: Optional[Dict[str, str]] = None,
+            *,
+            include_response_headers: bool = False,
     ) -> Any:
         data = None
         if payload is not None:
@@ -128,15 +131,17 @@ class TraktClient:
         try:
             with urllib.request.urlopen(request, timeout=_REQUEST_TIMEOUT) as response:
                 body = response.read().decode("utf-8") or "{}"
+                response_headers = response.headers if include_response_headers else None
         except urllib.error.HTTPError as error:
             body = error.read().decode("utf-8") or "{}"
             raise TraktError(f"HTTP {error.code}: {body[:200]}") from error
         except Exception as error:  # noqa: BLE001
             raise TraktError(f"请求失败：{error}") from error
         try:
-            return json.loads(body)
+            result = json.loads(body)
         except json.JSONDecodeError:
-            return {}
+            result = {}
+        return (result, response_headers) if include_response_headers else result
 
     def _api_headers(self) -> Dict[str, str]:
         return {
@@ -231,14 +236,32 @@ class TraktClient:
 
     # ---------------- 数据 ----------------
     def watchlist(self, kind: str) -> List[Dict[str, Any]]:
-        """读取 Watchlist；kind 取 shows / movies。"""
-        url = f"{API_BASE}/sync/watchlist/{kind}?extended=full"
-        try:
-            payload = self._request("GET", url, headers=self._api_headers())
-        except TraktError as error:
-            logger.warning(f"读取 Trakt Watchlist({kind}) 失败：{error}")
-            return []
-        return payload if isinstance(payload, list) else []
+        """按页读取 Watchlist；kind 取 shows / movies。"""
+        rows: List[Dict[str, Any]] = []
+        page = page_count = 1
+        headers = self._api_headers()
+        while page <= page_count:
+            query = urllib.parse.urlencode({
+                "extended": "full", "page": page, "limit": _WATCHLIST_PAGE_SIZE,
+            })
+            url = f"{API_BASE}/sync/watchlist/{kind}?{query}"
+            try:
+                payload, response_headers = self._request(
+                    "GET", url, headers=headers, include_response_headers=True,
+                )
+            except TraktError as error:
+                logger.warning(f"读取 Trakt Watchlist({kind}) page={page} 失败：{error}")
+                break  # 保留前面已读到的条目
+            if not isinstance(payload, list) or not payload:
+                break
+            rows.extend(payload)
+            if page == 1:
+                try:
+                    page_count = int(response_headers.get("X-Pagination-Page-Count", "1"))
+                except (TypeError, ValueError):
+                    logger.warning(f"Trakt Watchlist({kind}) 页数无效，仅处理第一页")
+            page += 1
+        return rows
 
 
 def _iter_entries(kind: str, rows: Iterable[Dict[str, Any]]) -> Iterable[Dict[str, Any]]:
