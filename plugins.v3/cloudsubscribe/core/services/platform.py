@@ -1554,6 +1554,7 @@ class PlatformIntegrationService(OwnerDelegator):
         ):
             results = []
             pending_titles = []
+            pending_selections = []
             for item in detected:
                 item_result = self.submit_platform_links(
                     subscribe_id=subscribe_id,
@@ -1564,13 +1565,14 @@ class PlatformIntegrationService(OwnerDelegator):
                     seasons=list(item.get("seasons") or []),
                     selection_scope=selection_scope,
                     detect_multiple=False,
-                    auto_select_first=True,
+                    auto_select_first=auto_select_first,
                 )
                 results.append(item_result)
                 if isinstance(item_result, dict):
                     item_data = item_result.get("data")
                     if isinstance(item_data, dict) and item_data.get("selection_required"):
                         pending_titles.append(str(item.get("title") or "").strip())
+                        pending_selections.append(item_result)
 
             # 只识别出一个媒体时保持原有交互，便于正常弹出候选项
             if len(results) == 1:
@@ -1589,7 +1591,7 @@ class PlatformIntegrationService(OwnerDelegator):
                     media_list.append(dict(media))
             if pending_titles:
                 messages.append(
-                    "以下媒体匹配到多个候选，请单独发送其分享链接后再选择："
+                    "以下媒体匹配到多个候选，请在下方消息中选择："
                     + "、".join(title for title in pending_titles if title)
                 )
             # 多部媒体可能返回完全相同的提示，去重后再拼给用户看
@@ -1599,14 +1601,17 @@ class PlatformIntegrationService(OwnerDelegator):
             success = bool(valid_results) and all(
                 bool(item.get("success")) for item in valid_results
             )
+            result_data: Dict[str, Any] = {
+                "media": media_list,
+                "results": results,
+            }
+            if pending_selections:
+                result_data["pending_selections"] = pending_selections
             return {
                 "success": success,
                 "message": "；".join(messages)
                            or ("多媒体资源已提交" if success else "部分媒体提交失败"),
-                "data": {
-                    "media": media_list,
-                    "results": results,
-                },
+                "data": result_data,
             }
 
         if selected_candidate is None:

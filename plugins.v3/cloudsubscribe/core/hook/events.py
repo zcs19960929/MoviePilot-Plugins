@@ -393,9 +393,26 @@ class PluginEventHandler(OwnerDelegator):
         safe_data = safe_result.get("data")
         if not isinstance(safe_data, dict):
             safe_data = {}
+        pending_selections = safe_data.get("pending_selections")
+        if isinstance(pending_selections, list):
+            for pending in pending_selections:
+                if not isinstance(pending, dict):
+                    continue
+                pending_buttons = self._remote_link_result_buttons(pending)
+                if not pending_buttons:
+                    continue
+                try:
+                    self._post_command_message(
+                        event_data,
+                        f"【网盘订阅】{label + ' ' if label else ''}请选择媒体",
+                        self._format_remote_link_result(pending),
+                        buttons=pending_buttons,
+                    )
+                except Exception as error:
+                    logger.error(f"Telegram 候选选择消息发送失败：{error}", exc_info=True)
         logger.info(
             f"Telegram 资源提交完成：成功={bool(safe_result.get('success'))}，"
-            f"需要选择={bool(safe_data.get('selection_required'))}，"
+            f"需要选择={bool(safe_data.get('selection_required') or pending_selections)}，"
             f"结果={safe_result.get('message') or '无'}"
         )
         return result
@@ -408,6 +425,28 @@ class PluginEventHandler(OwnerDelegator):
         return f"telegram:{channel}:{source}:{userid}"
 
     @staticmethod
+    def _format_media_summary(media: dict) -> str:
+        media_type = {
+            "movie": "电影",
+            "tv": "电视剧",
+        }.get(media.get("media_type"), "媒体")
+        year = f" ({media.get('year')})" if media.get("year") else ""
+        seasons = [
+            int(value) for value in media.get("seasons") or []
+            if str(value).isdigit() and int(value) > 0
+        ]
+        if not seasons and media.get("season"):
+            try:
+                seasons = [int(media.get("season"))]
+            except (TypeError, ValueError):
+                seasons = []
+        season = (
+            " · " + "/".join(f"S{value:02d}" for value in sorted(set(seasons)))
+            if seasons else ""
+        )
+        return f"{media.get('title') or '未知媒体'}{year} · {media_type}{season}"
+
+    @staticmethod
     def _format_remote_link_result(result: dict) -> str:
         # 防御：提交链路异常时可能返回 None 或非字典结构，直接崩溃会让整个
         # telegram 处理线程中断，表现为「机器人毫无反应」。
@@ -417,6 +456,31 @@ class PluginEventHandler(OwnerDelegator):
         if not isinstance(data, dict):
             data = {}
         if not data.get("selection_required"):
+            raw_results = data.get("results")
+            results = (
+                [item for item in raw_results if isinstance(item, dict)]
+                if isinstance(raw_results, list) else []
+            )
+            if len(results) > 1:
+                lines: list = []
+                for index, item in enumerate(results[:10], start=1):
+                    item_data = item.get("data")
+                    media = item_data.get("media") if isinstance(item_data, dict) else None
+                    reason = str(item.get("message") or "").strip()
+                    if isinstance(media, dict) and media:
+                        lines.append(
+                            f"{index}. {PluginEventHandler._format_media_summary(media)}"
+                        )
+                        if not item.get("success"):
+                            lines.append(f"   └ ❌ {reason or '提交失败'}")
+                        elif reason:
+                            lines.append(f"   └ {reason}")
+                    elif isinstance(item_data, dict) and item_data.get("selection_required"):
+                        lines.append(f"{index}. {reason or '匹配到多个 TMDB 媒体，请先选择'}")
+                        lines.append("   └ ⏳ 请在下方消息中点选正确候选")
+                    else:
+                        lines.append(f"{index}. ❌ {reason or '提交失败'}")
+                return "\n".join(lines) if lines else "未从分享内容识别到媒体信息"
             # 单媒体时 data["media"] 是 dict；一个分享拆成多个媒体时是 list。
             raw_media = data.get("media")
             if isinstance(raw_media, dict):
@@ -425,50 +489,11 @@ class PluginEventHandler(OwnerDelegator):
                 media_items = [item for item in raw_media if isinstance(item, dict)]
             else:
                 media_items = []
-            raw_results = data.get("results")
-            results = raw_results if isinstance(raw_results, list) else []
-            multi = len(media_items) > 1
-            # 多媒体时不重复同一句汇总，把结果放到各自条目下，便于逐条对照
-            lines: list = [] if multi else [
-                str(result.get("message") or "资源提交失败")
-            ]
-            for index, media in enumerate(media_items[:10]):
+            lines = [str(result.get("message") or "资源提交失败")]
+            for media in media_items[:10]:
                 if not media:
                     continue
-                media_type = {
-                    "movie": "电影",
-                    "tv": "电视剧",
-                }.get(media.get("media_type"), "媒体")
-                year = f" ({media.get('year')})" if media.get("year") else ""
-                seasons = [
-                    int(value) for value in media.get("seasons") or []
-                    if str(value).isdigit() and int(value) > 0
-                ]
-                if not seasons and media.get("season"):
-                    try:
-                        seasons = [int(media.get("season"))]
-                    except (TypeError, ValueError):
-                        seasons = []
-                season = (
-                    " · " + "/".join(f"S{value:02d}" for value in sorted(set(seasons)))
-                    if seasons else ""
-                )
-                title_text = (
-                    f"{media.get('title') or '未知媒体'}{year} · {media_type}{season}"
-                )
-                lines.append(
-                    f"{index + 1}. {title_text}" if multi
-                    else f"已识别：{title_text}"
-                )
-                if len(results) > index:
-                    item = results[index]
-                    if not isinstance(item, dict):
-                        continue
-                    reason = str(item.get("message") or "").strip()
-                    if not item.get("success"):
-                        lines.append(f"   └ ❌ {reason or '提交失败'}")
-                    elif multi and reason:
-                        lines.append(f"   └ {reason}")
+                lines.append(f"已识别：{PluginEventHandler._format_media_summary(media)}")
             if not lines:
                 lines = ["未从分享内容识别到媒体信息"]
             return "\n".join(lines)
